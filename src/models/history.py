@@ -25,3 +25,7 @@ class TrainingHistory:
 
     def __getitem__(self, key):
         return self.metrics[key]
+
+    def __len__(self) -> int:
+        """Number of recorded epochs."""
+        return len(self.metrics["train_loss"])

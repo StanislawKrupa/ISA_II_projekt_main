@@ -16,4 +16,5 @@ class LeakyReLU(Layer):
         return self.xp.where(x > 0, x, self.alpha * x)
 
     def backward(self, output_gradient: Array) -> Array:
-        return output_gradient * self.xp.where(self.input > 0, 1.0, self.alpha)
+        # where(..., 1.0, alpha) would build a float64 array and promote the whole gradient to float64
+        return self.xp.where(self.input > 0, output_gradient, output_gradient * self.alpha)

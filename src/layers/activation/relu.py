@@ -16,5 +16,6 @@ class ReLU(Layer):
 
     def backward(self, output_gradient: Array) -> Array:
         assert self.input is not None
-        relu_gradient = (self.input > 0).astype(float)
+        # keep the gradient's dtype (astype(float) would silently promote float32 gradients to float64)
+        relu_gradient = (self.input > 0).astype(output_gradient.dtype)
         return output_gradient * relu_gradient
