@@ -1,0 +1,1614 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage{hyperref}
+
+\geometry{margin=2.3cm}
+\definecolor{accent}{RGB}{0,80,160}
+\hypersetup{colorlinks=true, linkcolor=accent, urlcolor=accent, citecolor=accent}
+\captionsetup{font=small, labelfont=bf}
+\setlength{\parskip}{0.45em}
+
+% Wykresy wyeksportowane z notebooka leżą w folderze raport_wykresy/ obok tego pliku.
+% Ścieżka jest względna - raport kompiluje się bez ręcznej edycji, o ile folder jest w tym samym katalogu.
+\graphicspath{{raport_wykresy/}}
+
+\newcommand{\wykres}[3][0.92]{%
+  \begin{figure}[H]
+    \centering
+    \includegraphics[width=#1\linewidth]{#2}
+    \caption{#3}
+    \label{fig:#2}
+  \end{figure}}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+\begin{document}
+
+% =====================================================================
+\begin{titlepage}
+  \centering
+  \vspace*{5cm}
+  {\Huge\bfseries Projekt -- Głębokie Sieci Neuronowe\par}
+  \vspace{1.2cm}
+  {\Large Własna biblioteka sieci neuronowych (NumPy/CuPy)\\[2pt]
+   w zadaniu rozpoznawania aktywności człowieka (HAR)\par}
+  \vspace{2.5cm}
+  {\large Stanisław Krupa 254977 \qquad Julia Budziszewska 267769\par}
+  \vfill
+  {\large Grudzień 2026\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+% =====================================================================
+\section{Temat i cel projektu}
+
+Celem projektu było \textbf{samodzielne zaimplementowanie biblioteki do uczenia głębokich sieci neuronowych}
+-- bez użycia PyTorch ani TensorFlow jako silnika obliczeń -- oraz wykorzystanie jej do rozwiązania
+rzeczywistego problemu: \textbf{rozpoznawania aktywności człowieka} (ang.\ \emph{Human Activity Recognition}, HAR)
+na podstawie sygnałów z~akcelerometru i~żyroskopu smartfona.
+
+Biblioteka opiera się wyłącznie na operacjach tablicowych NumPy~\cite{van2011numpy}, a~na karcie graficznej
+-- na kompatybilnej z~nim bibliotece CuPy~\cite{okuta2017cupy}. Wszystkie elementy sieci (propagacja w~przód,
+propagacja wsteczna, optymalizatory, funkcje straty, pętla uczenia) zostały napisane od podstaw.
+
+Zakres projektu:
+\begin{itemize}[nosep]
+  \item implementacja warstw, funkcji aktywacji, funkcji straty, optymalizatorów i~modelu sekwencyjnego,
+  \item backend obliczeniowy z~automatycznym wyborem CPU (NumPy) lub GPU (CuPy),
+  \item trening jednowymiarowej sieci konwolucyjnej (1D CNN) dla trzech reprezentacji danych:
+        \emph{raw}, \emph{magnitude} i~\emph{hybrid},
+  \item porównanie z~podejściami referencyjnymi: tą samą architekturą w~PyTorch~\cite{paszke2019pytorch},
+        transformerem PatchTST~\cite{nie2023patchtst} oraz rekurencyjną siecią GRU~\cite{chung2014gru},
+  \item analiza najtrudniejszych klas (pozycje statyczne Sit/Stand/Lay) i~porównanie wydajności CPU vs GPU,
+  \item część superkomputerowa: profilowanie treningu, wyszukanie wąskiego gardła i~jego przyspieszenie
+        własnymi jądrami CUDA C++ z~porównaniem czasu i~jakości przed i~po.
+\end{itemize}
+
+% =====================================================================
+\section{Opis problemu i zbioru danych HAR}
+
+\textbf{Problem.} Zadaniem jest klasyfikacja wielokanałowego szeregu czasowego zarejestrowanego przez smartfon
+do jednej z~18 aktywności. Jest to klasyfikacja wieloklasowa sekwencji o~\emph{zmiennej długości}, w~której
+dobre wyniki osiągają sieci konwolucyjne i~rekurencyjne~\cite{wang2019survey, ronao2016cnn, hammerla2016deep}.
+
+\textbf{Zbiór danych.} Wykorzystano zbiór KU-HAR v1.0~\cite{sikder2021kuhar}
+(plik \code{KU-HAR\_v1.0\_raw\_samples.csv}):
+\begin{itemize}[nosep]
+  \item 9\,185 próbek, 18 klas, 6 kanałów: przyspieszenie liniowe (X, Y, Z) i~prędkość kątowa (X, Y, Z),
+  \item częstotliwość próbkowania 100\,Hz, maksymalnie 1\,500 kroków czasowych (15\,s),
+  \item każdy wiersz CSV to spłaszczony wektor: $6 \times 1500$ wartości, etykieta i~rzeczywista długość nagrania;
+        krótsze nagrania są dopełnione zerami.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llll}
+\toprule
+\textbf{Klasa} & \textbf{Opis} & \textbf{Klasa} & \textbf{Opis} \\
+\midrule
+Stand & stanie & Jump & skakanie \\
+Sit & siedzenie & Push-up & pompki \\
+Talk-sit & rozmowa na siedząco & Sit-up & brzuszki \\
+Talk-stand & rozmowa na stojąco & Walk & chodzenie \\
+Stand-sit & przejście stanie--siedzenie & Walk-backward & chodzenie tyłem \\
+Lay & leżenie & Walk-circle & chodzenie po okręgu \\
+Lay-stand & przejście leżenie--stanie & Run & bieg \\
+Pick & podnoszenie przedmiotu & Stair-up / Stair-down & wchodzenie / schodzenie po schodach \\
+ & & Table-tennis & tenis stołowy \\
+\bottomrule
+\end{tabular}
+\caption{Klasy aktywności w~zbiorze KU-HAR.}
+\end{table}
+
+\textbf{Niezbalansowanie klas.} Najliczniejsza klasa (Stand-sit, 791 próbek) jest 4,6 razy liczniejsza od
+najmniej licznej (Walk-circle, 172 próbki), dlatego oprócz dokładności raportowane jest
+\textbf{makro-F1}, w~którym każda klasa ma jednakową wagę.
+
+\wykres[0.8]{dane_licznosc_klas.png}{Liczność klas w~zbiorze KU-HAR.}
+
+\textbf{Ważna właściwość danych.} Analiza z~rozdziału~\ref{sec:sitlay} pokazała, że w~sygnale przyspieszenia
+\textbf{usunięto składową grawitacyjną} -- średnie przyspieszenie w~każdej osi dla pozycji statycznych jest
+bliskie zeru. Dane nie niosą więc informacji o~orientacji telefonu, co bezpośrednio utrudnia rozróżnienie
+siedzenia, stania i~leżenia.
+
+\textbf{Podział danych.} We wszystkich eksperymentach użyto \textbf{jednego, wspólnego} podziału
+stratyfikowanego (\code{random\_state=42}): trening / walidacja / test = 5\,511 / 1\,837 / 1\,837 próbek
+(60\,/\,20\,/\,20\,\%). Zbiór walidacyjny służy do wczesnego zatrzymania, a~zbiór testowy wyłącznie do
+końcowej oceny. Wszystkie warianty danych i~wszystkie modele są oceniane na \emph{tych samych} próbkach testowych.
+
+\textbf{Reprezentacje wejścia.} Sprawdzono trzy warianty przygotowania danych:
+\begin{itemize}[nosep]
+  \item \textbf{raw} -- 6 surowych kanałów,
+  \item \textbf{magnitude} -- 2 kanały: moduły wektorów $\|\mathbf{a}\| = \sqrt{a_x^2+a_y^2+a_z^2}$ oraz
+        $\|\boldsymbol{\omega}\|$ (cechy niezależne od orientacji~\cite{yurtman2017orientation}),
+  \item \textbf{hybrid} -- 8 kanałów: 6 surowych + 2 moduły.
+\end{itemize}
+Każdy kanał jest standaryzowany (\code{StandardScaler} z~biblioteki scikit-learn~\cite{pedregosa2011sklearn}), a~część dopełniona zerami po standaryzacji
+jest ponownie zerowana. Rzeczywiste długości nagrań są przekazywane do sieci jako maska.
+
+% =====================================================================
+\section{Opis implementacji}
+
+\subsection{Struktura repozytorium}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\ttfamily}l X}
+\toprule
+\textrm{\textbf{Ścieżka}} & \textbf{Zawartość} \\
+\midrule
+src/backend.py & wybór backendu obliczeniowego NumPy/CuPy (\code{BackendManager}, \code{BackendPolicy}) \\
+src/layers/ & warstwy: \code{Conv1D}, \code{Dense}, \code{BatchNormalization}, \code{GlobalConcatPool1D},
+              \code{MaskedGlobalAveragePool1D} \\
+src/layers/activation/ & \code{ReLU}, \code{LeakyReLU}, \code{ELU}, \code{Sigmoid}, \code{Tanh},
+              \code{Softmax}, \code{Dropout}, \code{Flatten} \\
+src/loss/ & funkcje straty: \code{CrossEntropy} (z~opcjonalnymi wagami klas), \code{MSE} \\
+src/optimizer/ & optymalizatory: \code{SGD}, \code{Adam} \\
+src/models/ & \code{Network} (pętla uczenia, predykcja, zapis/odczyt), \code{Sequential},
+              \code{TrainingHistory} \\
+src/profiling.py & profiler kroku treningu (czas forward/backward każdej warstwy i~aktualizacji wag, synchronizacja GPU) \\
+src/cuda/ & własne jądra CUDA C++ (\code{kernels.py}) i~warstwy z~nich korzystające: \code{FusedConv1D},
+              \code{FusedBatchNormalization}, \code{FusedLeakyReLU}, \code{FusedELU}, \code{FusedAdam} \\
+tests/ & testy jednostkowe (pytest: 85 zaliczonych, 2 pominięte, 1 oczekiwany błąd) \\
+app/ & aplikacja FastAPI do odbioru danych z~czujników telefonu (WebSocket) i~klasyfikacji na żywo \\
+neural\_network\_showcase\_vol1.ipynb & główny notebook z~eksperymentami opisanymi w~raporcie \\
+models/ & zapisane modele i~historie treningu (\code{*.nnp}, \code{*.pt}, \code{*.history.pkl}) \\
+pyproject.toml, uv.lock & zależności (menedżer \code{uv}), opcjonalna grupa \code{gpu} \\
+\bottomrule
+\end{tabularx}
+\caption{Struktura repozytorium.}
+\end{table}
+
+\subsection{Zaimplementowany backend obliczeniowy (CPU/GPU)}
+
+Wszystkie warstwy odwołują się do modułu obliczeniowego przez właściwość \code{self.xp}, która wskazuje
+na \code{numpy} albo \code{cupy}. Dzięki temu ten sam kod działa na CPU i~na GPU -- CuPy ma interfejs
+zgodny z~NumPy~\cite{okuta2017cupy}.
+
+\begin{itemize}
+  \item \code{BackendPolicy(use\_gpu, min\_gpu\_bytes)} określa, czy użyć GPU i~od jakiego rozmiaru danych
+        (domyślnie 8\,MB) opłaca się przenosić obliczenia na kartę graficzną.
+  \item \code{BackendManager.configure()} sprawdza dostępność CuPy, obecność GPU oraz to, czy
+        kompilator NVRTC potrafi zbudować jądro dla danej karty. Jeśli którykolwiek warunek nie jest spełniony,
+        backend przełącza się bezpiecznie na NumPy.
+  \item \code{to\_numpy()} / \code{asarray()} przenoszą dane między pamięcią RAM a~VRAM,
+        a~\code{free\_memory()} zwalnia pule pamięci CuPy.
+  \item Przy zapisie model jest konwertowany do NumPy, a~przy odczycie -- do aktualnego backendu,
+        więc model wytrenowany na GPU można wczytać na komputerze bez karty graficznej.
+\end{itemize}
+
+Środowisko testowe: karta NVIDIA GeForce RTX 5070 (architektura Blackwell, \code{sm\_120}),
+CuPy \code{cupy-cuda12x[ctk]} z~CUDA~12.8, PyTorch 2.11 (cu128).
+
+\subsection{Pipeline eksperymentów w~notebooku}
+
+Notebook \code{neural\_network\_showcase\_vol1.ipynb} realizuje następujące kroki:
+\begin{enumerate}[nosep]
+  \item wczytanie CSV i~przygotowanie tensora $(N, C, T)$ dla wybranego wariantu (\code{prepare\_har\_dataset}),
+  \item wspólny stratyfikowany podział train/val/test,
+  \item budowa modelu (\code{prepare\_model}) i~trening z~wczesnym zatrzymaniem oraz spadkiem współczynnika uczenia,
+  \item ewaluacja: macierz pomyłek, precision/recall/F1 dla każdej klasy, najczęściej mylone pary klas,
+  \item porównanie wariantów danych, porównanie z~PyTorch, PatchTST i~GRU, analiza klas Sit/Lay,
+        pomiar wydajności CPU vs GPU.
+\end{enumerate}
+
+\textbf{Pamięć podręczna modeli.} Trening wszystkich modeli trwa łącznie kilkanaście minut, dlatego każda
+komórka treningowa najpierw szuka gotowego modelu w~folderze \code{models/}
+(\code{train\_or\_load}, \code{torch\_train\_or\_load}). Razem z~modelem zapisywana jest historia treningu,
+więc wykresy krzywych uczenia można odtworzyć bez ponownego trenowania. Flaga \code{RETRAIN = True} wymusza
+trening od zera.
+
+% =====================================================================
+\section{Opis zaimplementowanych algorytmów}
+
+Każda warstwa dziedziczy po klasie \code{Layer} i~implementuje trzy metody: \code{build()} (leniwa
+inicjalizacja wag przy pierwszym wywołaniu, gdy znany jest kształt wejścia), \code{forward()} oraz
+\code{backward()}, która przyjmuje gradient straty względem wyjścia warstwy, zapisuje gradienty wag
+w~\code{self.gradients} i~zwraca gradient względem wejścia.
+
+\subsection{Warstwy sieci}
+
+\paragraph{Conv1D.} Splot jednowymiarowy z~parametrami \code{filters}, \code{kernel\_size}, \code{stride},
+\code{padding}. Dla wejścia $x \in \mathbb{R}^{B \times C_{in} \times T}$:
+\[
+  y_{b,f,t} = \sum_{c=1}^{C_{in}} \sum_{k=0}^{K-1} W_{f,c,k}\, x_{b,c,\,t\cdot s + k} + b_f,
+  \qquad T_{out} = \left\lfloor \frac{T + 2p - K}{s} \right\rfloor + 1 .
+\]
+Implementacja nie używa pętli po czasie. Okna wejścia są tworzone jako \emph{widok} tablicy
+(\code{as\_strided}, technika \emph{im2col} bez kopiowania), a~splot sprowadza się do jednego
+\code{tensordot}. W~propagacji wstecznej $\partial L/\partial W$ to \code{tensordot} gradientu wyjścia z~oknami,
+a~gradient wejścia jest akumulowany w~widoku okien tablicy wyzerowanej (jak pokazano w~rozdziale~\ref{sec:hpc-grad}, przy nakładających się oknach ten sposób gubi część wkładów -- poprawną wersję zawiera \code{FusedConv1D}). Wagi są inicjalizowane metodą He~\cite{he2015delving}:
+$W \sim \mathcal{N}(0,\, 2/(C_{in}K))$.
+
+\paragraph{Dense.} Warstwa w~pełni połączona $y = xW + b$, gradienty
+$\partial L/\partial W = x^\top g$, $\partial L/\partial b = \sum g$, $\partial L/\partial x = g W^\top$.
+Inicjalizacja He. Gradienty są zapisywane do prealokowanych buforów (\code{out=}), co ogranicza alokacje pamięci.
+
+\paragraph{BatchNormalization~\cite{ioffe2015bn}.} W~trybie treningu normalizuje wejście statystykami
+z~batcha i~aktualizuje średnie kroczące (\code{momentum=0.9}); w~trybie predykcji używa średnich kroczących:
+\[
+  \hat{x} = \frac{x - \mu}{\sqrt{\sigma^2 + \varepsilon}}, \qquad y = \gamma \hat{x} + \beta .
+\]
+Propagacja wsteczna jest zaimplementowana według pełnego wzoru (z~gradientami względem $\mu$ i~$\sigma^2$).
+Parametry $\gamma,\beta$ są tworzone dla \emph{ostatniej} osi tensora -- w~blokach konwolucyjnych jest to
+oś czasu, a~nie kanałów (zob.\ podrozdział~\ref{sec:problemy}).
+
+\paragraph{GlobalConcatPool1D.} Agregacja po czasie, która uwzględnia maskę długości: łączy
+\textbf{maskowaną średnią} (suma dzielona przez rzeczywistą długość sekwencji po przejściu przez sploty)
+z~\textbf{maksimum} po czasie. Z~$F$ map cech powstaje wektor o~długości $2F$. Gradient średniej rozkładany
+jest równomiernie, a~gradient maksimum trafia tylko do pozycji \code{argmax}. Dostępna jest też prostsza
+\code{MaskedGlobalAveragePool1D}~\cite{lin2014gap}.
+
+\paragraph{Dropout~\cite{srivastava2014dropout}.} Odwrócony dropout: w~treningu zeruje losowe neurony
+z~prawdopodobieństwem $r$ i~skaluje pozostałe przez $1/(1-r)$; w~predykcji przepuszcza wejście bez zmian.
+
+\paragraph{Maska długości.} \code{Sequential} przelicza maskę po każdej warstwie \code{Conv1D} według
+wzoru na $T_{out}$, dzięki czemu warstwa poolingowa wie, ile kroków czasowych każdej próbki zawiera
+prawdziwy sygnał, a~ile -- dopełnienie.
+
+\subsection{Funkcje aktywacji}
+
+\begin{table}[H]
+\centering
+\small
+\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{lll}
+\toprule
+\textbf{Funkcja} & \textbf{Forward} $f(x)$ & \textbf{Pochodna} $f'(x)$ \\
+\midrule
+ReLU & $\max(0, x)$ & $\mathbb{1}[x>0]$ \\
+LeakyReLU~\cite{maas2013lrelu} & $x$ dla $x>0$, $\alpha x$ w~p.p.\ ($\alpha=0.01$) & $1$ dla $x>0$, $\alpha$ w~p.p. \\
+ELU~\cite{clevert2016elu} & $x$ dla $x>0$, $\alpha(e^x-1)$ w~p.p. & $1$ dla $x>0$, $\alpha e^x$ w~p.p. \\
+Sigmoid & $1/(1+e^{-x})$ & $f(x)(1-f(x))$ \\
+Tanh & $\tanh x$ & $1-\tanh^2 x$ \\
+Softmax & $e^{x_i - \max_j x_j} / \sum_k e^{x_k - \max_j x_j}$ & $s \odot \big(g - \textstyle\sum_k g_k s_k\big)$ \\
+\bottomrule
+\end{tabular}
+\caption{Zaimplementowane funkcje aktywacji. Dla Softmax podano iloczyn jakobianu z~gradientem $g$.}
+\end{table}
+
+Softmax odejmuje maksimum w~każdym wierszu dla stabilności numerycznej. Propagacja wsteczna jest
+liczona bez jawnego tworzenia macierzy jakobianu ($O(K)$ zamiast $O(K^2)$ na próbkę).
+Wszystkie aktywacje zachowują typ \code{float32} wejścia (zob.\ podrozdział~\ref{sec:problemy}).
+
+\subsection{Funkcje straty}
+
+\paragraph{Entropia krzyżowa (CrossEntropy).} Dla etykiet w~postaci one-hot $y$ i~predykcji $p$
+(obcinanych do $[10^{-7},\, 1-10^{-7}]$):
+\[
+  L = \frac{\sum_i w_i \ell_i}{\sum_i w_i}, \qquad \ell_i = -\sum_k y_{ik}\log p_{ik}, \qquad
+  \frac{\partial L}{\partial p_{ik}} = -\frac{w_i\, y_{ik}}{p_{ik} \sum_j w_j},
+\]
+gdzie $w_i$ to waga klasy prawdziwej próbki $i$. Bez wag ($w_i=1$) jest to zwykła średnia entropia krzyżowa.
+Wagi klas zostały dodane na potrzeby eksperymentów z~rozdziału~\ref{sec:sitlay}. Normalizacja przez sumę wag
+odpowiada konwencji PyTorch. Modele zapisane przed dodaniem wag nadal poprawnie się wczytują.
+
+\paragraph{MSE.} $L = \frac{1}{n}\sum (y - \hat{y})^2$, $\partial L / \partial \hat{y} = 2(\hat{y}-y)/n$.
+
+\subsection{Optymalizatory}
+
+\paragraph{SGD.} $\theta \leftarrow \theta - \eta \nabla_\theta L$.
+
+\paragraph{Adam~\cite{kingma2015adam}.} Utrzymuje wykładnicze średnie gradientu i~jego kwadratu dla
+każdego parametru. Korekcja obciążenia jest wliczona w~efektywny współczynnik uczenia:
+\[
+  m \leftarrow \beta_1 m + (1-\beta_1) g, \quad
+  v \leftarrow \beta_2 v + (1-\beta_2) g^2, \quad
+  \theta \leftarrow \theta - \eta\,\frac{\sqrt{1-\beta_2^t}}{1-\beta_1^t}\,\frac{m}{\sqrt{v}+\varepsilon},
+\]
+z~domyślnymi $\beta_1=0.9$, $\beta_2=0.999$, $\varepsilon=10^{-8}$, $\eta=10^{-3}$.
+Aktualizacje wykonywane są \emph{w~miejscu}, bez alokowania nowych tablic.
+
+\subsection{Model sekwencyjny -- Sequential}
+
+\code{Sequential} przechowuje listę warstw i~dziedziczy po klasie bazowej \code{Network}, która zapewnia:
+\begin{itemize}[nosep]
+  \item \code{compile(loss, optimizer)} -- przypisanie funkcji straty i~optymalizatora,
+  \item \code{train\_step()} -- forward przez wszystkie warstwy, obliczenie straty, backward w~odwrotnej
+        kolejności, aktualizacja wag optymalizatorem,
+  \item \code{fit()} -- pętla po epokach z~tasowaniem danych i~podziałem na mini-batche oraz:
+    \begin{itemize}[nosep]
+      \item walidacją po każdej epoce (strata i~dokładność),
+      \item \textbf{spadkiem współczynnika uczenia} co \code{lr\_decay\_epochs} epok (mnożnik \code{lr\_decay}),
+      \item \textbf{wczesnym zatrzymaniem} (\code{patience}, \code{min\_delta}) z~przywróceniem wag z~najlepszej epoki,
+      \item zapisem historii (\code{TrainingHistory}: strata, dokładność, lr, czas epoki),
+    \end{itemize}
+  \item \code{predict()} -- predykcja w~paczkach po 512 próbek; po niej zwalniane są bufory
+        pośrednie warstw, co jest kluczowe dla pamięci GPU,
+  \item \code{save()} / \code{load()} -- serializacja całego modelu (pickle) razem z~etykietami i~obiektem
+        \code{StandardScaler}, dzięki czemu model jest samowystarczalny, np.\ w~aplikacji \code{app/}.
+\end{itemize}
+
+\subsection{Architektura modelu 1D CNN}
+\label{sec:arch}
+
+We wszystkich wariantach danych użyto tej samej architektury (\code{prepare\_model}):
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{rll}
+\toprule
+\textbf{\#} & \textbf{Warstwa} & \textbf{Parametry} \\
+\midrule
+1 & Conv1D + BatchNorm + LeakyReLU & 32 filtry, $K=31$, $s=1$, $p=15$ \\
+2 & Conv1D + BatchNorm + LeakyReLU & 64 filtry, $K=15$, $s=2$, $p=7$ \\
+3 & Dropout & $r=0.2$ \\
+4 & Conv1D + BatchNorm + ELU & 128 filtrów, $K=7$, $s=2$, $p=3$ \\
+5 & GlobalConcatPool1D (masked avg + max) & wyjście: 256 cech \\
+6 & Dense + BatchNorm + ELU & 128 neuronów \\
+7 & Dropout & $r=0.5$ \\
+8 & Dense + Softmax & 18 klas \\
+\bottomrule
+\end{tabular}
+\caption{Architektura sieci 1D CNN. Liczba parametrów: 134\,964 (raw), 130\,996 (magnitude), 136\,948 (hybrid).}
+\end{table}
+
+Duże jądro pierwszej warstwy ($K=31$, ok.\ 0{,}3\,s sygnału) pozwala uchwycić pojedynczy krok lub
+powtórzenie ruchu. Kolejne warstwy z~krokiem 2 skracają sekwencję czterokrotnie (1500 $\to$ 375) i~zwiększają
+pole recepcyjne. Pooling średnia\,+\,maksimum odpowiada odpowiednio na pytania \emph{,,jak wygląda ruch
+przeciętnie''} i~\emph{,,czy wystąpił charakterystyczny pik''}.
+
+\textbf{Hiperparametry treningu:} Adam ($\eta=10^{-3}$), maksymalnie 150 epok, spadek $\eta$ o~25\,\% co 30 epok,
+wczesne zatrzymanie po 20 epokach bez poprawy straty walidacyjnej o~co najmniej $10^{-3}$, batch 256
+(raw, magnitude) lub 128 (hybrid). Wszystkie treningi wykonano na GPU (CuPy).
+
+% =====================================================================
+\section{Wyniki eksperymentów}
+
+Wszystkie metryki w~tym rozdziale dotyczą zbioru testowego (1\,837 próbek).
+
+% ---------------------------------------------------------------------
+\subsection{Wariant 1: Dane surowe (raw)}
+
+\subsubsection{Krzywa uczenia}
+
+Trening zatrzymał się po 88 epokach (najlepsza epoka: 68), średnio 0{,}97\,s na epokę, łącznie 87\,s.
+Strata walidacyjna spada równolegle do treningowej aż do ok.\ 60. epoki; później zaczyna oscylować wokół
+0{,}2, a~strata treningowa nadal maleje. Wczesne zatrzymanie przywraca wagi sprzed początku przeuczenia.
+
+\wykres{raw_krzywa_uczenia.png}{Wariant raw -- strata i~dokładność na zbiorze treningowym i~walidacyjnym.}
+
+\subsubsection{Macierz pomyłek}
+
+\wykres[0.78]{raw_macierz_pomylek.png}{Wariant raw -- macierz pomyłek na zbiorze testowym.}
+
+Błędy są skupione niemal wyłącznie w~lewym górnym rogu macierzy -- w~pozycjach statycznych
+(Stand, Sit, Talk-sit, Lay). Aktywności dynamiczne są rozpoznawane prawie bezbłędnie.
+
+\subsubsection{Metryki per aktywność}
+
+\wykres{raw_f1_per_aktywnosc.png}{Wariant raw -- F1-score dla każdej aktywności.}
+
+Najsłabsze klasy: Lay (F1 = 0{,}744, recall 0{,}678), Sit (0{,}762), Stand (0{,}834) i~Talk-sit (0{,}855).
+Talk-sit ma prawie pełny recall (0{,}991), ale niską precyzję (0{,}752) -- model ,,wrzuca'' do tej klasy
+część próbek Stand i~Lay. Trzynaście z~osiemnastu klas osiąga F1 $\geq 0{,}95$.
+
+\subsubsection{Najbardziej mylone pary klas}
+
+\wykres[0.75]{raw_mylone_pary.png}{Wariant raw -- pary klas o~największym wzajemnym błędzie
+(suma znormalizowanych pomyłek w~obu kierunkach).}
+
+Dominującą parą jest Sit$\leftrightarrow$Lay (0{,}27), a~kolejne to Talk-sit$\leftrightarrow$Lay
+i~Stand$\leftrightarrow$Sit. Jedyną parą z~ruchem jest Walk$\leftrightarrow$Walk-circle.
+
+\subsubsection{Podsumowanie metryk -- wariant raw}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Accuracy & Macro F1 & Macro precision & Macro recall & Weighted F1 \\
+\midrule
+0{,}937 & 0{,}941 & 0{,}945 & 0{,}941 & 0{,}936 \\
+\bottomrule
+\end{tabular}
+\caption{Wariant raw -- metryki globalne.}
+\end{table}
+
+% ---------------------------------------------------------------------
+\subsection{Wariant 2: Dane magnitudy (magnitude)}
+
+\subsubsection{Krzywa uczenia}
+
+Model magnitude został wytrenowany we wcześniejszej wersji notebooka, zanim wprowadzono zapisywanie
+historii treningu, i~jest wczytywany z~dysku. Krzywa uczenia nie jest więc dostępna; odtworzenie jej
+wymaga ponownego treningu z~\code{RETRAIN = True}. Ustawienia treningu były identyczne jak dla wariantu raw.
+
+\subsubsection{Macierz pomyłek}
+
+\wykres[0.78]{mag_macierz_pomylek.png}{Wariant magnitude -- macierz pomyłek na zbiorze testowym.}
+
+\subsubsection{Metryki per aktywność}
+
+\wykres{mag_f1_per_aktywnosc.png}{Wariant magnitude -- F1-score dla każdej aktywności.}
+
+Utrata informacji o~kierunku ruchu wyraźnie pogarsza wyniki pozycji statycznych: Sit (F1 = 0{,}557,
+recall 0{,}454), Stand (0{,}629), Lay (0{,}722). Spadki widać też w~aktywnościach, które różnią się głównie
+\emph{kierunkiem}: Walk-backward (0{,}894) i~Walk-circle (0{,}892) wobec 0{,}989 i~0{,}939 w~wariancie raw.
+
+\subsubsection{Najbardziej mylone pary klas}
+
+\wykres[0.75]{mag_mylone_pary.png}{Wariant magnitude -- najbardziej mylone pary klas.}
+
+Najsilniej mylona para to Stand$\leftrightarrow$Sit (0{,}55 -- dwukrotnie więcej niż najgorsza para
+w~wariancie raw), a~następnie Stand$\leftrightarrow$Lay.
+
+\subsubsection{Podsumowanie metryk -- wariant magnitude}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Accuracy & Macro F1 & Macro precision & Macro recall & Parametry \\
+\midrule
+0{,}887 & 0{,}888 & 0{,}900 & 0{,}890 & 130\,996 \\
+\bottomrule
+\end{tabular}
+\caption{Wariant magnitude -- metryki globalne.}
+\end{table}
+
+% ---------------------------------------------------------------------
+\subsection{Wariant 3: Dane hybrydowe (hybrid)}
+
+\subsubsection{Krzywa uczenia}
+
+Trening trwał 107 epok (najlepsza epoka: 87), średnio 1{,}10\,s na epokę, łącznie 119\,s. Strata
+walidacyjna jest wyraźnie bardziej ,,poszarpana'' w~pierwszych 30 epokach niż w~wariancie raw
+(mniejszy batch: 128) i~stabilizuje się po pierwszym obniżeniu współczynnika uczenia.
+
+\wykres{hybrid_krzywa_uczenia.png}{Wariant hybrid -- strata i~dokładność na zbiorze treningowym i~walidacyjnym.}
+
+\subsubsection{Macierz pomyłek}
+
+\wykres[0.78]{hybrid_macierz_pomylek.png}{Wariant hybrid -- macierz pomyłek na zbiorze testowym.}
+
+\subsubsection{Metryki per aktywność}
+
+\wykres{hybrid_f1_per_aktywnosc.png}{Wariant hybrid -- F1-score dla każdej aktywności.}
+
+Wariant hybrid najlepiej rozpoznaje Stand (F1 = 0{,}874) i~Talk-sit (0{,}903) spośród trzech wariantów,
+ale najsłabiej Sit (0{,}602): recall Sit wynosi tylko 0{,}471, a~34\,\% próbek Sit jest klasyfikowanych jako Lay.
+Aktywności dynamiczne są rozpoznawane bardzo dobrze -- trzy klasy (Pick, Walk-backward, Table-tennis) mają F1 równe 1{,}000.
+
+\subsubsection{Najbardziej mylone pary klas}
+
+\wykres[0.75]{hybrid_mylone_pary.png}{Wariant hybrid -- najbardziej mylone pary klas.}
+
+\subsubsection{Podsumowanie metryk -- wariant hybrid}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Accuracy & Macro F1 & Macro precision & Macro recall & Weighted F1 \\
+\midrule
+0{,}936 & 0{,}940 & 0{,}943 & 0{,}944 & 0{,}933 \\
+\bottomrule
+\end{tabular}
+\caption{Wariant hybrid -- metryki globalne.}
+\end{table}
+
+% =====================================================================
+\section{Porównanie wariantów danych}
+
+\subsection{Zbiorcze zestawienie metryk}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Wariant} & \textbf{Kanały} & \textbf{Accuracy} & \textbf{Macro F1} & \textbf{F1 Sit} & \textbf{F1 Lay} & \textbf{F1 Stand} & \textbf{s/epokę} \\
+\midrule
+raw       & 6 & \textbf{0{,}937} & \textbf{0{,}941} & \textbf{0{,}762} & \textbf{0{,}744} & 0{,}834 & 0{,}97 \\
+magnitude & 2 & 0{,}887 & 0{,}888 & 0{,}557 & 0{,}722 & 0{,}629 & -- \\
+hybrid    & 8 & 0{,}936 & 0{,}940 & 0{,}602 & 0{,}724 & \textbf{0{,}874} & 1{,}10 \\
+\bottomrule
+\end{tabular}
+\caption{Porównanie trzech wariantów danych na wspólnym zbiorze testowym.}
+\end{table}
+
+\wykres[0.85]{warianty_metryki_globalne.png}{Metryki globalne dla trzech wariantów danych.}
+\wykres{warianty_f1_per_aktywnosc.png}{F1-score dla każdej aktywności w~trzech wariantach danych.}
+
+\subsection{Wnioski z~porównania}
+
+\begin{itemize}
+  \item \textbf{Same moduły (magnitude) nie wystarczają} -- spadek o~5 punktów procentowych dokładności.
+        Moduł wektora usuwa informację o~kierunku ruchu, a~dane KU-HAR nie zawierają grawitacji, więc
+        w~pozycjach statycznych pozostaje tylko bardzo słaby sygnał amplitudy mikroruchów.
+  \item \textbf{Raw i~hybrid dają praktycznie ten sam wynik} (różnica 0{,}001 w~dokładności i~makro-F1).
+        Moduły nie wnoszą nowej informacji, bo sieć może je sama wyznaczyć z~surowych kanałów.
+        Zmienia się jedynie \emph{rozkład} błędów między klasami statycznymi (hybrid lepiej rozpoznaje Stand,
+        gorzej Sit).
+  \item \textbf{Zmienność między treningami jest porównywalna z~różnicami między wariantami.}
+        Ten sam model raw wytrenowany w~rozdziale~\ref{sec:pytorch} (batch 128, bez spadku współczynnika
+        uczenia) osiągnął 0{,}954 dokładności, czyli o~1{,}7 p.p.\ więcej. Różnice poniżej ok.\ 2 p.p.\ nie
+        powinny być interpretowane jako przewaga jednego wariantu bez powtórzenia treningu z~różnymi ziarnami losowania.
+  \item We wszystkich wariantach \textbf{problemem są wyłącznie pozycje statyczne}: Stand, Sit, Talk-sit i~Lay.
+        Aktywności dynamiczne osiągają F1 rzędu 0{,}95--1{,}00 niezależnie od reprezentacji.
+\end{itemize}
+
+\textbf{Uwaga metodologiczna.} We wcześniejszej wersji notebooka porównanie wariantów wykonywano na
+osobno wylosowanym podziale (\code{random\_state=2}, bez stratyfikacji). Większość tamtego ,,zbioru testowego''
+była wykorzystana do treningu, co zawyżało wyniki. Obecnie wszystkie warianty są oceniane na tym samym,
+wcześniej niewidzianym zbiorze testowym, co jest sprawdzane asercją w~kodzie.
+
+% =====================================================================
+\section{Porównanie z~innymi podejściami}
+
+\subsection{Porównanie z~PyTorch}
+\label{sec:pytorch}
+
+\subsubsection{Architektura}
+
+W~PyTorch odtworzono \textbf{dokładnie tę samą architekturę} co w~rozdziale~\ref{sec:arch}: te same warstwy
+\code{Conv1d}, \code{BatchNorm1d}, \code{LeakyReLU(0.01)}, \code{ELU}, \code{Dropout}, \code{Linear}
+oraz \code{Softmax}. Warstwa \code{GlobalConcatPool} nie istnieje w~PyTorch i~została napisana jako własny
+\code{nn.Module} z~tą samą maskowaną średnią i~maskowanym maksimum. Długości sekwencji są przeliczane po
+każdym splocie tak jak w~\code{Sequential}. Model ma 130\,162 parametry; różnica względem własnej
+implementacji (134\,964) wynika wyłącznie z~parametrów normalizacji wsadowej (zob.\ podrozdział~\ref{sec:problemy}).
+
+\subsubsection{Konfiguracja eksperymentu}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+ & \textbf{Własna sieć} & \textbf{PyTorch} \\
+\midrule
+Dane & raw, ten sam podział & raw, ten sam podział \\
+Optymalizator & Adam, $\eta=10^{-3}$ & \code{torch.optim.Adam}, $\eta=10^{-3}$ \\
+Funkcja straty & CrossEntropy (własna) & NLLLoss na $\log$(softmax) \\
+Batch / max epok & 128 / 150 & 128 / 150 \\
+Wczesne zatrzymanie & patience 20, $\Delta_{min}=10^{-3}$ & patience 20, $\Delta_{min}=10^{-3}$ \\
+Przywracanie najlepszych wag & tak & nie (wagi z~ostatniej epoki) \\
+Urządzenie & RTX 5070 (CuPy) & RTX 5070 (CUDA) \\
+\bottomrule
+\end{tabular}
+\caption{Konfiguracja porównania z~PyTorch.}
+\end{table}
+
+\subsubsection{Wyniki treningu}
+
+\wykres{pytorch_krzywe_uczenia.png}{Krzywe uczenia: własna implementacja vs PyTorch (ta sama architektura).}
+
+Krzywe obu implementacji mają ten sam kształt i~ten sam poziom straty walidacyjnej (ok.\ 0{,}12--0{,}2), co
+potwierdza poprawność własnej propagacji wstecznej. Najniższa strata walidacyjna wyniosła 0{,}140 (własna)
+i~0{,}116 (PyTorch).
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lcc}
+\toprule
+ & \textbf{Własna sieć} & \textbf{PyTorch} \\
+\midrule
+Epoki (najlepsza) & 142 (122) & 112 (92) \\
+Średni czas epoki & 1{,}007\,s & \textbf{0{,}294\,s} \\
+Całkowity czas treningu & 143{,}7\,s & \textbf{38{,}0\,s} \\
+Liczba parametrów & 134\,964 & 130\,162 \\
+\midrule
+Test accuracy & \textbf{0{,}954} & 0{,}948 \\
+Macro F1 & \textbf{0{,}958} & 0{,}950 \\
+Macro precision / recall & 0{,}958 / 0{,}958 & 0{,}949 / 0{,}951 \\
+F1 Sit / Lay / Stand & 0{,}815 / 0{,}837 / 0{,}846 & 0{,}763 / 0{,}730 / 0{,}916 \\
+\bottomrule
+\end{tabular}
+\caption{Własna implementacja vs PyTorch -- wyniki na zbiorze testowym.}
+\end{table}
+
+\wykres[0.6]{pytorch_czas_epoki.png}{Średni czas epoki (bez pierwszej epoki, która zawiera rozgrzewkę GPU).}
+\wykres{pytorch_f1_per_aktywnosc.png}{F1-score dla każdej aktywności: własna implementacja vs PyTorch.}
+
+\subsubsection{Wnioski}
+
+\begin{itemize}
+  \item \textbf{Jakość jest porównywalna.} Własna sieć osiągnęła 0{,}954 dokładności wobec 0{,}948 dla PyTorch.
+        Różnica mieści się w~zmienności między treningami i~częściowo wynika z~tego, że pętla PyTorch
+        nie przywraca najlepszych wag.
+  \item \textbf{PyTorch jest ok.\ 3,4 razy szybszy na epokę.} PyTorch korzysta z~zoptymalizowanych
+        jąder cuDNN~\cite{chetlur2014cudnn} dla splotu i~normalizacji, podczas gdy własna implementacja
+        składa splot z~ogólnych operacji CuPy (\code{as\_strided} + \code{tensordot}), które materializują
+        duże tablice pośrednie.
+  \item Podobny przebieg krzywych uczenia \emph{nie} jest dowodem poprawności gradientów: późniejszy test
+        numeryczny (rozdział~\ref{sec:hpc-grad}) wykazał błędny gradient wejścia oryginalnego \code{Conv1D},
+        mimo że obie implementacje uczą się podobnie.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Porównanie z~PatchTSTForClassification}
+
+\subsubsection{Architektura}
+
+PatchTST~\cite{nie2023patchtst} to transformer~\cite{vaswani2017attention} dla szeregów czasowych.
+Zastosowano implementację \code{PatchTSTForClassification} z~biblioteki Hugging Face
+Transformers~\cite{wolf2020transformers}. Główne idee:
+\begin{itemize}[nosep]
+  \item \textbf{patching} -- sekwencja każdego kanału jest dzielona na fragmenty długości 16 z~krokiem 8;
+        z~1\,500 kroków powstaje 186 ,,tokenów'' zamiast 1\,500, co drastycznie zmniejsza koszt atencji,
+  \item \textbf{niezależność kanałów} -- każdy kanał jest przetwarzany przez ten sam enkoder osobno,
+  \item enkoder: 3 warstwy, $d_{model}=128$, 4 głowice atencji, FFN 512, normalizacja wsadowa,
+        sinusoidalne kodowanie pozycji, token \code{[CLS]} i~uśrednianie przed głowicą klasyfikacyjną.
+\end{itemize}
+Optymalizator AdamW ($\eta=10^{-4}$), batch 16, maks.\ 150 epok, wczesne zatrzymanie jak wyżej,
+z~przywracaniem najlepszych wag. Model ma 610\,962 parametry -- 4,5 razy więcej niż własna sieć.
+PatchTST nie otrzymuje maski długości, więc ,,widzi'' także dopełnienie zerami.
+
+\subsubsection{Wyniki treningu}
+
+\wykres{patchtst_krzywa_uczenia.png}{PatchTST (raw) -- krzywe uczenia.}
+
+Trening zakończył się po 61 epokach, a~najlepsza była 41. epoka (strata walidacyjna 0{,}185). Model uczy się
+bardzo szybko: po 5 epokach osiąga 91\,\% dokładności walidacyjnej. Od 41. epoki dokładność treningowa wynosi
+100\,\%, a~strata treningowa spada do $10^{-5}$ -- model zapamiętuje zbiór treningowy, a~strata walidacyjna
+rośnie. Średni czas epoki to 5{,}15\,s, a~cały trening trwał 315\,s.
+
+\subsubsection{Ewaluacja na zbiorze testowym}
+
+\wykres[0.78]{patchtst_macierz_pomylek.png}{PatchTST (raw) -- macierz pomyłek.}
+\wykres{patchtst_f1_per_aktywnosc.png}{PatchTST (raw) -- F1-score dla każdej aktywności.}
+\wykres[0.7]{patchtst_mylone_pary.png}{PatchTST (raw) -- najbardziej mylone pary klas.}
+
+Dokładność testowa wyniosła 0{,}962, a~makro-F1 0{,}961. PatchTST jest \textbf{najlepszym modelem
+w~pozycjach statycznych}: F1 Stand 0{,}943, Sit 0{,}903, Lay 0{,}941. Jego najsłabsze klasy to Sit (0{,}903)
+i~Talk-sit (0{,}925). Za to w~części aktywności dynamicznych (Pick, Push-up, Sit-up, Stair-up) wypada nieco gorzej
+niż własna sieć.
+
+\subsubsection{Wnioski}
+
+\begin{itemize}[nosep]
+  \item Najwyższa jakość wśród badanych modeli, uzyskana dzięki znacznie większej pojemności i~mechanizmowi
+        atencji, który porównuje dowolnie odległe fragmenty nagrania.
+  \item Koszt jest wysoki: 4,5 razy więcej parametrów, ok.\ 5 razy dłuższa epoka i~3,6 razy dłuższy trening
+        niż własna sieć.
+  \item Model wyraźnie się przeucza (100\,\% dokładności treningowej). Przywracanie najlepszych wag
+        jest tu niezbędne; potencjalnie pomogłyby dropout lub regularyzacja wag.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Porównanie z~GRU}
+
+\subsubsection{Architektura}
+
+GRU (\emph{Gated Recurrent Unit})~\cite{cho2014gru, chung2014gru} to sieć rekurencyjna, która przetwarza
+sekwencję krok po kroku i~utrzymuje stan ukryty sterowany bramkami aktualizacji i~resetu. Zastosowano model:
+\begin{itemize}[nosep]
+  \item 2 warstwy \code{nn.GRU}, 128 jednostek ukrytych, dropout 0{,}2 między warstwami,
+  \item \textbf{stan ukryty z~ostatniego rzeczywistego kroku} każdej sekwencji (indeks wybierany według
+        długości nagrania, a~nie ostatni krok dopełnienia),
+  \item BatchNorm, Dropout 0{,}3 i~warstwa liniowa do 18 klas; 153\,874 parametry.
+\end{itemize}
+Adam ($\eta=10^{-3}$), batch 32, maks.\ 150 epok, wczesne zatrzymanie z~przywracaniem najlepszych wag.
+
+\subsubsection{Wyniki treningu}
+
+\wykres{gru_krzywa_uczenia.png}{GRU (raw) -- krzywe uczenia.}
+
+Trening przebiegał poprawnie do 18. epoki (dokładność walidacyjna 0{,}89). W~19.\ epoce nastąpiło
+\textbf{załamanie treningu}: strata treningowa wzrosła z~0{,}23 do 0{,}92, a~dokładność spadła do 0{,}66.
+Jest to typowy objaw eksplodujących gradientów w~sieciach rekurencyjnych na długich (1\,500 kroków)
+sekwencjach. Model nie wrócił już do wcześniejszego poziomu i~wczesne zatrzymanie zakończyło trening po
+36 epokach, przywracając wagi z~16. epoki. Średni czas epoki: 1{,}72\,s, trening: 62\,s.
+
+\subsubsection{Ewaluacja na zbiorze testowym}
+
+\wykres[0.78]{gru_macierz_pomylek.png}{GRU (raw) -- macierz pomyłek.}
+\wykres{gru_f1_per_aktywnosc.png}{GRU (raw) -- F1-score dla każdej aktywności.}
+\wykres[0.7]{gru_mylone_pary.png}{GRU (raw) -- najbardziej mylone pary klas.}
+
+Dokładność testowa wyniosła 0{,}899, a~makro-F1 0{,}908 -- najmniej spośród badanych modeli na danych raw.
+Prawie cała strata dotyczy pozycji statycznych: Lay ma recall zaledwie 0{,}33 (55\,\% próbek Lay
+klasyfikowanych jest jako Sit), F1 Lay 0{,}484, Sit 0{,}617, Stand 0{,}630. Aktywności dynamiczne GRU
+rozpoznaje bardzo dobrze (Run 0{,}990, Table-tennis 0{,}991, Stand-sit 1{,}000).
+
+\subsubsection{Wnioski}
+
+\begin{itemize}[nosep]
+  \item GRU dobrze modeluje dynamikę ruchu, ale jest \textbf{niestabilny} w~treningu na długich sekwencjach.
+        Przycinanie normy gradientu (\emph{gradient clipping}) prawdopodobnie zapobiegłoby załamaniu.
+  \item Wynik jest wrażliwy na przebieg pojedynczego treningu: wcześniejszy trening tego samego modelu
+        (bez załamania) osiągnął ok.\ 0{,}97 dokładności, a~na danych hybrid GRU uzyskał 0{,}926.
+  \item Sieć rekurencyjna nie może zrównoleglić obliczeń po czasie, a~mimo to dzięki cuDNN jej epoka na GPU
+        (1{,}7\,s) trwa tylko ok.\ 1,8 razy dłużej niż epoka własnej sieci CNN.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Zbiorcze zestawienie podejść}
+
+W~notebooku przeprowadzono bezpośrednie porównanie (\emph{head-to-head}) trzech modeli w~jednakowych warunkach:
+ten sam podział danych, maksymalnie 150 epok, wczesne zatrzymanie (patience 20, $\Delta_{min}=10^{-3}$),
+przywracanie najlepszych wag i~czas epoki mierzony jednakowo (trening + walidacja). Każdy model zachowuje
+własny optymalizator, współczynnik uczenia i~rozmiar batcha. Porównanie przeprowadzono dla obu reprezentacji
+wejścia: raw (6 kanałów) i~hybrid (8 kanałów).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{l ccc c ccc}
+\toprule
+ & \multicolumn{3}{c}{\textbf{raw (6 kanałów)}} & & \multicolumn{3}{c}{\textbf{hybrid (8 kanałów)}} \\
+\cmidrule{2-4}\cmidrule{6-8}
+ & \textbf{Własna} & \textbf{PatchTST} & \textbf{GRU} & & \textbf{Własna} & \textbf{PatchTST} & \textbf{GRU} \\
+\midrule
+Parametry & \textbf{134\,964} & 610\,962 & 153\,874 & & \textbf{136\,948} & 615\,570 & 154\,642 \\
+Epoki (najlepsza) & 88 (68) & 61 (41) & 36 (16) & & 107 (87) & 59 (39) & 72 (52) \\
+Średni czas epoki [s] & \textbf{0{,}97} & 5{,}15 & 1{,}72 & & \textbf{1{,}10} & 7{,}33 & 1{,}78 \\
+Czas do najlepszej epoki [s] & 67{,}4 & 211{,}6 & \textbf{27{,}7} & & 97{,}1 & 290{,}0 & \textbf{92{,}5} \\
+Całkowity czas treningu [s] & 86{,}9 & 314{,}5 & \textbf{62{,}2} & & \textbf{118{,}9} & 432{,}9 & 128{,}1 \\
+Inferencja [ms/próbkę] & \textbf{0{,}06} & 0{,}30 & 0{,}09 & & \textbf{0{,}07} & 0{,}40 & 0{,}10 \\
+\midrule
+Test accuracy & 0{,}937 & \textbf{0{,}962} & 0{,}899 & & 0{,}936 & \textbf{0{,}964} & 0{,}926 \\
+Macro F1 & 0{,}941 & \textbf{0{,}961} & 0{,}908 & & 0{,}940 & \textbf{0{,}963} & 0{,}932 \\
+Weighted F1 & 0{,}936 & \textbf{0{,}962} & 0{,}898 & & 0{,}933 & \textbf{0{,}964} & 0{,}925 \\
+Wygrane aktywności (F1) & \textbf{7}/18 & 5/18 & 6/18 & & \textbf{8}/18 & 6/18 & 6/18 \\
+\bottomrule
+\end{tabular}
+\caption{Bezpośrednie porównanie trzech modeli na wspólnym zbiorze testowym. Pogrubiono najlepszą wartość
+w~każdej rundzie. ,,Wygrane aktywności'' -- liczba klas, w~których model ma najwyższe F1 (remisy liczone dla każdego).}
+\end{table}
+
+\wykres{h2h_hybrid_krzywe_uczenia.png}{Krzywe uczenia trzech modeli -- wejście hybrid
+(linia ciągła: walidacja, przerywana: trening, gwiazdka: najlepsza epoka).}
+\wykres{h2h_raw_krzywe_uczenia.png}{Krzywe uczenia trzech modeli -- wejście raw.}
+\wykres{h2h_hybrid_dokladnosc_vs_czas.png}{Dokładność walidacyjna w~funkcji czasu treningu -- wejście hybrid.}
+\wykres{h2h_hybrid_f1_per_aktywnosc.png}{F1 dla każdej aktywności -- wejście hybrid.}
+\wykres{h2h_raw_f1_per_aktywnosc.png}{F1 dla każdej aktywności -- wejście raw.}
+\wykres[0.85]{h2h_raw_vs_hybrid.png}{Zmiana makro-F1 po dodaniu kanałów modułów (raw $\to$ hybrid) dla każdego modelu.}
+
+\textbf{Podsumowanie porównania:}
+\begin{itemize}
+  \item \textbf{PatchTST wygrywa jakością} w~obu rundach (o~2,5--2,8 p.p.\ dokładności przed własną siecią),
+        głównie dzięki pozycjom statycznym. Własna sieć traci do najlepszego rywala najwięcej na Sit
+        ($-0{,}30$ F1 na hybrid) i~Lay ($-0{,}21$), a~wygrywa w~aktywnościach dynamicznych
+        (Run, Walk-circle, Stair-up, Sit-up).
+  \item \textbf{Własna sieć wygrywa efektywnością}: najmniej parametrów, najkrótsza epoka (5--7 razy krótsza
+        niż PatchTST, 1,6--1,8 razy krótsza niż GRU), najszybsza inferencja i~najwięcej wygranych aktywności.
+        W~punktacji kryteriów (9 kryteriów) wygrała 5 na hybrid i~4 na raw, PatchTST po 3.
+  \item \textbf{GRU najszybciej osiąga najlepszą epokę}, ale jest najmniej stabilny. Na nim dodanie kanałów
+        modułów daje największy zysk (+0{,}024 makro-F1), bo jawne moduły łagodzą trudność sieci rekurencyjnej
+        w~wyznaczeniu energii ruchu. Dla własnej sieci i~PatchTST zmiana jest pomijalna ($\pm 0{,}002$).
+\end{itemize}
+
+% =====================================================================
+\section{Analizy dodatkowe}
+
+\subsection{Dlaczego Sit i~Lay są trudne?}
+\label{sec:sitlay}
+
+We wszystkich wariantach i~wszystkich modelach największe błędy dotyczą pozycji statycznych.
+Przeprowadzono analizę w~trzech krokach.
+
+\paragraph{Gdzie trafiają błędy?} Macierze pomyłek zawężone do klas Stand, Sit, Talk-sit i~Lay pokazują,
+że każdy model myli te klasy inaczej. Własna sieć (raw) myli Lay z~Sit (17\,\%) i~Talk-sit (13\,\%),
+w~wariancie hybrid -- Sit z~Lay (34\,\%). GRU (raw) przypisuje Sit aż 55\,\% próbek Lay.
+Najmniej pomyłek popełnia PatchTST (przekątna 0{,}86--0{,}97). Błędy niemal nigdy nie wychodzą poza
+tę grupę czterech klas (kolumna ,,Other'').
+
+\wykres{sitlay_macierze_postaw.png}{Pomyłki między pozycjami statycznymi dla każdego modelu i~wejścia
+(odsetek próbek danej klasy prawdziwej).}
+
+\paragraph{Jak wygląda sygnał?} Dla każdej próbki treningowej policzono w~jednostkach fizycznych
+(po odwróceniu standaryzacji, tylko w~części bez dopełnienia) średnie przyspieszenie w~każdej osi
+oraz wartość skuteczną (RMS) przyspieszenia i~prędkości kątowej.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Aktywność} & \textbf{śr.\ acc X} & \textbf{śr.\ acc Y} & \textbf{śr.\ acc Z} & \textbf{RMS acc} & \textbf{RMS gyro} \\
+\midrule
+Stand    & 0{,}0000  & $-0{,}0002$ & 0{,}0024  & 0{,}056 & 0{,}015 \\
+Sit      & 0{,}0011  & 0{,}0001    & 0{,}0060  & 0{,}041 & 0{,}012 \\
+Talk-sit & 0{,}0009  & 0{,}0006    & 0{,}0010  & 0{,}169 & 0{,}053 \\
+Lay      & $-0{,}0031$ & 0{,}0001  & 0{,}0005  & 0{,}062 & 0{,}023 \\
+Walk     & 0{,}0602  & $-0{,}0055$ & $-0{,}1788$ & 4{,}456 & 0{,}817 \\
+\bottomrule
+\end{tabular}
+\caption{Mediany statystyk sygnału w~zbiorze treningowym (jednostki fizyczne).}
+\end{table}
+
+\wykres{sitlay_statystyki_sygnalu.png}{Rozkład średniego przyspieszenia w~osiach oraz RMS przyspieszenia
+i~prędkości kątowej (skala logarytmiczna) dla pozycji statycznych i~chodu.}
+
+Wnioski z~analizy sygnału:
+\begin{itemize}[nosep]
+  \item \textbf{Średnie przyspieszenie wszystkich pozycji statycznych wynosi ok.\ 0.} Gdyby sygnał zawierał
+        grawitację, średnia wskazywałaby kierunek ,,w~dół'' (ok.\ 9{,}81\,m/s$^2$) i~różniłaby się między
+        staniem, siedzeniem i~leżeniem, czyli orientacją telefonu. Grawitacja została więc usunięta
+        z~danych i~\textbf{informacja o~orientacji jest niedostępna}.
+  \item Jedyną różnicą jest \textbf{ilość mikroruchów}: RMS przyspieszenia 0{,}041 (Sit), 0{,}056 (Stand),
+        0{,}062 (Lay), a~rozkłady mocno na siebie zachodzą.
+  \item Po globalnej standaryzacji (odchylenie standardowe kanałów 1{,}5--2{,}4) sygnał pozycji statycznych ma
+        amplitudę rzędu 0{,}02--0{,}04, czyli jest niemal niewidoczny na tle chodu czy biegu.
+\end{itemize}
+
+\paragraph{Eksperymenty.} Własną sieć wytrenowano ponownie na danych raw z~ustawieniami z~wariantu~1,
+zmieniając \emph{jedną} rzecz naraz:
+\begin{itemize}[nosep]
+  \item \textbf{A -- zbalansowane wagi klas}: waga odwrotnie proporcjonalna do liczności klasy ($0{,}64$--$2{,}94$),
+  \item \textbf{B -- wagi pozycji}: waga 2 dla Stand, Sit i~Lay, 1 dla pozostałych,
+  \item \textbf{C -- kanały log-energii}: 2 dodatkowe kanały $\log_{10}$ kroczącego RMS (okno 0{,}5\,s)
+        modułu przyspieszenia i~prędkości kątowej; standaryzowane statystykami tylko ze zbioru treningowego,
+  \item \textbf{D -- C + B} jednocześnie.
+\end{itemize}
+Idea eksperymentu C: skala logarytmiczna rozciąga zakres małych amplitud, więc ,,prawie bez ruchu''
+i~,,lekki ruch'' stają się dla sieci czytelnie różne.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Eksperyment} & \textbf{Acc} & \textbf{Macro F1} & \textbf{F1 Stand} & \textbf{F1 Sit} & \textbf{F1 Talk-sit} & \textbf{F1 Lay} & \textbf{Epoki} \\
+\midrule
+Bazowy (wariant raw)  & 0{,}937 & 0{,}941 & 0{,}834 & 0{,}762 & 0{,}855 & 0{,}744 & 88 \\
+A -- wagi zbalansowane & 0{,}888 & 0{,}896 & 0{,}487 & 0{,}448 & 0{,}716 & 0{,}656 & 66 \\
+B -- wagi pozycji     & \textbf{0{,}946} & 0{,}947 & \textbf{0{,}858} & 0{,}783 & 0{,}874 & \textbf{0{,}835} & 112 \\
+C -- log-energia      & 0{,}941 & \textbf{0{,}950} & 0{,}732 & \textbf{0{,}802} & 0{,}882 & 0{,}811 & 139 \\
+D -- log-energia + wagi & 0{,}892 & 0{,}888 & 0{,}589 & 0{,}000 & \textbf{0{,}895} & 0{,}679 & 53 \\
+\bottomrule
+\end{tabular}
+\caption{Wyniki eksperymentów dla pozycji statycznych (zbiór testowy, pojedynczy trening każdego wariantu).}
+\end{table}
+
+\wykres{sitlay_eksperymenty_f1.png}{F1 pozycji statycznych w~poszczególnych eksperymentach.}
+\wykres{sitlay_baseline_vs_najlepszy.png}{Pomyłki między pozycjami statycznymi: model bazowy vs eksperyment B.}
+
+Interpretacja:
+\begin{itemize}
+  \item \textbf{B (wagi pozycji)} -- najlepszy wynik ogólny: +0{,}9 p.p.\ dokładności, +0{,}09 F1 dla Lay
+        (recall Lay wzrósł z~0{,}68 do 0{,}90) i~poprawa we wszystkich czterech klasach statycznych.
+  \item \textbf{C (log-energia)} -- najwyższe makro-F1 (0{,}950) i~najlepszy wynik dla Sit (+0{,}04), ale kosztem
+        Stand ($-0{,}10$). Nowa cecha niesie informację, lecz rozkłady RMS Stand i~Lay zachodzą na siebie.
+  \item \textbf{A (wagi zbalansowane)} -- pogorszenie. Niezbalansowanie zbioru KU-HAR dotyczy głównie
+        \emph{łatwych} klas (Walk-backward, Walk-circle, Table-tennis); zwiększenie ich wag osłabia klasy
+        statyczne, które i~tak mają przeciętną liczność.
+  \item \textbf{D} -- trening się nie powiódł: model nie rozpoznał poprawnie żadnej próbki Sit (F1 = 0),
+        a~wczesne zatrzymanie zakończyło trening już po 53 epokach. Połączenie dwóch zmian nie musi sumować
+        ich efektów; wynik może być też efektem niestabilności pojedynczego treningu.
+  \item Każdy wariant trenowano tylko raz, a~zmienność między treningami wynosi ok.\ 1--2 p.p.\ Wyniki należy
+        więc traktować jako wskazówkę kierunku, a~nie ostateczny dowód.
+\end{itemize}
+
+\textbf{Wniosek:} trudność Sit/Lay wynika przede wszystkim z~\textbf{braku informacji w~danych}
+(brak grawitacji, a~więc i~orientacji telefonu), a~nie ze słabości modelu. Ważenie klas i~cechy energii
+częściowo pomagają, ale pełne rozwiązanie wymagałoby sygnału z~grawitacją (np.\ surowego akcelerometru
+lub sygnału orientacji z~czujnika fuzji~\cite{shoaiB2014fusion}).
+
+\subsection{Wydajność obliczeniowa: CPU vs GPU}
+
+Każde rozwiązanie wytrenowano dwukrotnie -- na CPU i~na GPU (RTX 5070) -- na tym samym podzbiorze
+2\,048 próbek przez 3 epoki, bez walidacji. Miarą jest średni czas epoki z~pominięciem pierwszej,
+która zawiera jednorazowe koszty: utworzenie kontekstu CUDA, kompilację jąder NVRTC w~CuPy
+i~inicjalizację cuDNN.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\toprule
+\textbf{Rozwiązanie} & \textbf{CPU [s/epokę]} & \textbf{GPU [s/epokę]} & \textbf{Przyspieszenie} \\
+\midrule
+Własna sieć (NumPy $\to$ CuPy) & 15{,}71 & 0{,}332 & 47$\times$ \\
+PyTorch CNN                    & 3{,}21  & 0{,}105 & 30$\times$ \\
+PatchTST                       & 46{,}28 & 1{,}729 & 27$\times$ \\
+GRU                            & 52{,}61 & 0{,}562 & 94$\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Średni czas epoki na CPU i~GPU (2\,048 próbek, 6 kanałów $\times$ 1\,500 kroków).}
+\end{table}
+
+\wykres[0.85]{cpu_gpu_czas_epoki.png}{Czas epoki na CPU i~GPU (skala logarytmiczna).}
+\wykres[0.8]{cpu_gpu_przyspieszenie.png}{Przyspieszenie GPU względem CPU.}
+
+Wnioski:
+\begin{itemize}[nosep]
+  \item Przeniesienie własnej biblioteki na GPU \textbf{bez zmiany kodu warstw} (NumPy $\to$ CuPy) daje
+        47-krotne przyspieszenie -- więcej niż w~PyTorch CNN (30$\times$).
+  \item Na CPU własna implementacja jest ok.\ 5 razy wolniejsza od PyTorch, na GPU -- ok.\ 3 razy.
+        Różnicę na CPU tłumaczy kopiowanie dużych tablic okien w~\code{tensordot} oraz brak
+        wielowątkowych jąder splotu (PyTorch korzysta z~oneDNN).
+  \item Największy zysk z~GPU ma GRU (94$\times$), bo na CPU rekurencja po 1\,500 krokach jest sekwencyjna,
+        a~cuDNN wykonuje ją w~zoptymalizowanych, połączonych jądrach.
+\end{itemize}
+
+% =====================================================================
+\section{Optymalizacja obliczeń -- część superkomputerowa}
+\label{sec:hpc}
+
+Dotychczas sieć działała na GPU ,,za darmo'': CuPy wykonuje na karcie te same wyrażenia tablicowe co NumPy.
+W~tym rozdziale zeszliśmy poziom niżej -- zmierzyliśmy, który etap treningu jest wąskim gardłem, a~następnie
+przepisaliśmy go jako \textbf{własne jądra CUDA C++}. Plan prac odpowiada zaleceniom prowadzącego:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{6.2cm} X}
+\toprule
+\textbf{Zalecenie} & \textbf{Realizacja} \\
+\midrule
+Implementacja wybranego elementu z~literatury (Adam: średnie gradientu i~jego kwadratu, korekcja obciążenia)
+  & podrozdział~4.4; w~tym rozdziale dodatkowo jako jedno jądro CUDA (\code{FusedAdam}) \\
+Podłączenie optymalizatora do treningu (predykcja, błąd, propagacja wsteczna, aktualizacja)
+  & \code{Sequential.train\_step} i~\code{Network.fit} (podrozdział~4.5) \\
+Walidacja po każdej epoce, kontrola przeuczenia & \code{Network.fit}: strata i~dokładność walidacyjna,
+  wczesne zatrzymanie z~przywróceniem najlepszych wag \\
+Znalezienie wąskiego gardła -- osobny pomiar splotu, propagacji wstecznej i~aktualizacji wag
+  & profiler \code{src/profiling.py} (podrozdział~\ref{sec:hpc-profil}) \\
+Przyspieszenie najwolniejszego etapu, w~razie potrzeby w~innym języku
+  & jądra CUDA C++ w~\code{src/cuda/} (podrozdział~\ref{sec:hpc-jadra}) \\
+Porównanie czasu przed i~po oraz kontrola skuteczności modelu
+  & podrozdziały~\ref{sec:hpc-mikro}--\ref{sec:hpc-trening} \\
+\bottomrule
+\end{tabularx}
+\caption{Zalecenia dotyczące części superkomputerowej i~ich realizacja.}
+\end{table}
+
+\textbf{Dotychczasowy kod nie został zmieniony.} Nowa implementacja znajduje się w~osobnym pakiecie
+\code{src/cuda/} (\code{FusedConv1D}, \code{FusedBatchNormalization}, \code{FusedLeakyReLU}, \code{FusedELU},
+\code{FusedAdam}). Każda nowa klasa dziedziczy po oryginalnej, więc architektura, liczba parametrów i~ustawienia
+treningu są identyczne -- zmienia się tylko sposób wykonania obliczeń. Dzięki temu wszystkie wyniki z~poprzednich
+rozdziałów pozostają odtwarzalne i~można je bezpośrednio porównać z~nowymi. Porównywane są cztery warianty:
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Wariant} & \textbf{Gradient wejścia Conv1D} & \textbf{BatchNorm, aktywacje, Adam} \\
+\midrule
+Original (rozdziały 1--8) & oryginalny (zob.\ \ref{sec:hpc-grad}) & wyrażenia tablicowe CuPy \\
+Conv fix (CuPy loop) & poprawny, pętla po elementach jądra w~CuPy & wyrażenia tablicowe CuPy \\
+Fused kernels & oryginalny & własne jądra CUDA \\
+Fused kernels + col2im & poprawny, własne jądro CUDA \code{col2im\_1d} & własne jądra CUDA \\
+\bottomrule
+\end{tabular}
+\caption{Warianty implementacji porównywane w~rozdziale.}
+\end{table}
+
+% ---------------------------------------------------------------------
+\subsection{Profilowanie -- wyszukiwanie wąskiego gardła}
+\label{sec:hpc-profil}
+
+Moduł \code{src/profiling.py} na czas pomiaru podmienia metody \code{forward} i~\code{backward} każdej warstwy,
+funkcji straty oraz \code{update} optymalizatora na wersje mierzące czas, a~po pomiarze przywraca oryginały.
+Obliczenia na GPU są \textbf{asynchroniczne} -- zwykły pomiar czasu wokół wywołania CuPy zmierzyłby tylko
+\emph{zlecenie} jądra. Dlatego profiler synchronizuje urządzenie (\code{cudaDeviceSynchronize}) przed i~po każdym
+mierzonym wywołaniu, dzięki czemu czas jest przypisany do warstwy, która go faktycznie zużyła. Pierwsze kroki
+(budowa warstw, kompilacja jąder) są rozgrzewką i~nie są mierzone. Pomiar wykonano na prawdziwym batchu
+danych treningowych (raw): CPU -- batch 64, 3 kroki; GPU -- batch 256, 20 kroków.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{l rrr rrr}
+\toprule
+ & \multicolumn{3}{c}{\textbf{CPU (NumPy), batch 64}} & \multicolumn{3}{c}{\textbf{GPU (CuPy), batch 256}} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+\textbf{Typ warstwy} & forward & backward & udział & forward & backward & udział \\
+\midrule
+Conv1D        & 75{,}0 & 217{,}4 & \textbf{57{,}5\,\%} & 5{,}05 & 11{,}67 & 35{,}9\,\% \\
+BatchNorm     & 42{,}4 & 84{,}4  & 24{,}9\,\% & 4{,}95 & 12{,}97 & \textbf{38{,}5\,\%} \\
+Aktywacje     & 19{,}2 & 24{,}9  & 8{,}7\,\%  & 2{,}20 & 2{,}21  & 9{,}5\,\% \\
+Dropout       & 25{,}6 & 4{,}9   & 6{,}0\,\%  & 1{,}24 & 0{,}44  & 3{,}6\,\% \\
+Pooling       & 4{,}3  & 4{,}4   & 1{,}7\,\%  & 0{,}71 & 0{,}55  & 2{,}7\,\% \\
+Dense, Softmax, strata & 0{,}3 & 0{,}3 & 0{,}1\,\% & 0{,}49 & 0{,}40 & 1{,}9\,\% \\
+Adam (aktualizacja wag) & \multicolumn{2}{c}{1{,}2} & 0{,}2\,\% & \multicolumn{2}{c}{3{,}10} & 6{,}7\,\% \\
+\midrule
+\textbf{Krok treningu} & \multicolumn{2}{c}{\textbf{509\,ms}} & & \multicolumn{2}{c}{\textbf{46{,}6\,ms}} & \\
+\bottomrule
+\end{tabular}
+\caption{Czas kroku treningu według typu warstwy [ms] i~udział w~całym kroku.}
+\end{table}
+
+\wykres{hpc_profil_cpu_gpu.png}{Udział typów warstw w~czasie kroku treningu na CPU i~GPU.}
+\wykres[0.8]{hpc_najdrozsze_operacje.png}{Najdroższe pojedyncze operacje kroku treningu na GPU (wariant Original).}
+
+\textbf{Wąskie gardło zależy od urządzenia:}
+\begin{itemize}[nosep]
+  \item \textbf{CPU} -- dominuje splot (57\,\%), głównie jego propagacja wsteczna. Ograniczeniem są obliczenia
+        (\code{tensordot} na oknach im2col).
+  \item \textbf{GPU} -- splot liczy cuBLAS i~jest stosunkowo tani. Najwięcej czasu zajmują
+        \textbf{BatchNorm (38\,\%), aktywacje i~Adam} -- warstwy, które prawie nic nie liczą. Są one
+        ograniczone \emph{przepustowością pamięci}: każdy operator wyrażenia CuPy (\code{x - mean},
+        \code{* std\_inv}, \code{** 2}, \code{sum}, \ldots) to osobne jądro, które czyta i~zapisuje cały tensor
+        w~pamięci karty. Sama propagacja wsteczna BatchNorm wykonuje ok.\ 20 pełnych przejść po tensorze
+        $256 \times 32 \times 1500$ (49\,MB).
+\end{itemize}
+Ponieważ trening odbywa się na GPU, optymalizowaliśmy wąskie gardło GPU. Lekarstwem jest
+\textbf{fuzja jąder} (\emph{kernel fusion}): jedno ręcznie napisane jądro wykonuje cały wzór w~jednym przejściu po pamięci.
+
+% ---------------------------------------------------------------------
+\subsection{Weryfikacja gradientów -- wykryty błąd w~Conv1D}
+\label{sec:hpc-grad}
+
+Zanim zoptymalizuje się propagację wsteczną, trzeba mieć pewność, że jest poprawna -- nowe jądra mają
+odtwarzać wynik oryginału. Gradienty wszystkich trzech splotów modelu porównano z~\textbf{gradientami
+numerycznymi} (różnice centralne, \code{float64}, małe losowe wejście, te same wagi początkowe dla obu implementacji):
+\[
+  \frac{\partial L}{\partial x_i} \approx \frac{L(x + \varepsilon e_i) - L(x - \varepsilon e_i)}{2\varepsilon},
+  \qquad \text{błąd względny} = \frac{\| g_{\text{analityczny}} - g_{\text{numeryczny}} \|}{\| g_{\text{numeryczny}} \|}.
+\]
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llccc}
+\toprule
+\textbf{Warstwa} & \textbf{Implementacja} & \textbf{błąd $\partial L/\partial x$} & \textbf{błąd $\partial L/\partial W$} & \textbf{poprawny?} \\
+\midrule
+conv1 ($K=31$, $s=1$) & oryginalny Conv1D & $9{,}6 \cdot 10^{-1}$ & $2{,}0 \cdot 10^{-10}$ & nie \\
+                      & FusedConv1D       & $1{,}4 \cdot 10^{-9}$ & $2{,}0 \cdot 10^{-10}$ & tak \\
+conv2 ($K=15$, $s=2$) & oryginalny Conv1D & $9{,}1 \cdot 10^{-1}$ & $3{,}3 \cdot 10^{-10}$ & nie \\
+                      & FusedConv1D       & $1{,}7 \cdot 10^{-9}$ & $3{,}3 \cdot 10^{-10}$ & tak \\
+conv3 ($K=7$, $s=2$)  & oryginalny Conv1D & $8{,}5 \cdot 10^{-1}$ & $3{,}5 \cdot 10^{-10}$ & nie \\
+                      & FusedConv1D       & $1{,}3 \cdot 10^{-9}$ & $3{,}5 \cdot 10^{-10}$ & tak \\
+\bottomrule
+\end{tabular}
+\caption{Błąd względny gradientów splotu względem gradientu numerycznego.}
+\end{table}
+
+\wykres{hpc_gradient_conv.png}{Gradient wejścia pierwszego kanału: wartość numeryczna (szara), FusedConv1D (zielona,
+pokrywa się z~referencją) i~oryginalny Conv1D (czerwona, przerywana).}
+
+\textbf{Przyczyna błędu.} Oryginalny \code{Conv1D.backward} sumuje gradient wejścia instrukcją
+\code{dx\_windows += ...}, gdzie \code{dx\_windows} to widok \code{as\_strided}, którego okna \textbf{nachodzą na
+siebie} (krok mniejszy od rozmiaru jądra -- tak jest we wszystkich trzech splotach). NumPy i~CuPy nie sumują
+kilku zapisów do tej samej komórki pamięci w~jednej operacji \code{+=} -- każdy element zachowuje tylko jeden
+wkład z~$\lceil K/s \rceil$. Gradient wag jest poprawny, ale gradient przekazywany do \emph{wcześniejszych} warstw jest
+zniekształcony (błąd względny 85--96\,\%). Warstwy \code{conv1}, \code{conv2}, \code{bn1}, \code{bn2} i~ich aktywacje
+uczyły się więc na zniekształconym gradiencie. Sieć mimo to osiągała ok.\ 94\,\% dokładności, bo zniekształcony
+gradient jest skorelowany z~prawdziwym, a~ostatnia warstwa splotowa i~część gęsta dostają gradient poprawny.
+
+Błąd nie był widoczny ani w~krzywych uczenia, ani w~porównaniu z~PyTorch (rozdział~\ref{sec:pytorch}) -- wykrył go
+dopiero test numeryczny. Zgodnie z~założeniem rozdziału oryginalny \code{Conv1D} pozostał bez zmian
+(jego test w~\code{tests/test\_conv1d\_gradient.py} jest oznaczony jako oczekiwany błąd, \code{xfail}),
+a~poprawny gradient liczy \code{FusedConv1D}. Przy okazji wykryto drugi błąd oryginału: dla \code{padding=0}
+metoda \code{forward} kończy się wyjątkiem (w~modelu nie występuje).
+
+% ---------------------------------------------------------------------
+\subsection{Własne jądra CUDA C++}
+\label{sec:hpc-jadra}
+
+Jądra znajdują się w~\code{src/cuda/kernels.py} jako kod źródłowy CUDA C++. CuPy kompiluje je w~trakcie działania
+programu kompilatorem NVRTC (\code{cupy.RawKernel}, \code{cupy.ElementwiseKernel}), więc nie jest potrzebna
+instalacja Visual Studio ani \code{nvcc}. Skompilowane jądra są buforowane -- kompilacja kosztuje tylko pierwsze wywołanie.
+Wybraliśmy CUDA C++ zamiast C++ na CPU, ponieważ trening odbywa się na GPU, a~zmierzone wąskie gardło dotyczy właśnie GPU.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\ttfamily}l >{\raggedright\arraybackslash}p{3.6cm} X c}
+\toprule
+\textrm{\textbf{Jądro}} & \textbf{Typ} & \textbf{Zastępuje} & \textbf{Przejścia} \\
+\midrule
+column\_dual\_sum & \code{RawKernel}, redukcja w~pamięci współdzielonej + \code{atomicAdd}
+  & średnia i~wariancja (BN forward), $\sum dy$ i~$\sum dy\,\hat{x}$ (BN backward) & 2 statystyki w~1 \\
+bn\_forward\_train/infer & \code{ElementwiseKernel} & \code{x - mean}, \code{* std\_inv}, \code{* gamma + beta} & $\sim$10 $\to$ 2 \\
+bn\_backward & \code{ElementwiseKernel} & pełny wzór propagacji wstecznej BN & $\sim$20 $\to$ 2 \\
+leaky\_relu\_*, elu\_* & \code{ElementwiseKernel} & \code{where}, \code{exp}, mnożenia & 3--4 $\to$ 1 \\
+adam\_update & \code{ElementwiseKernel}, w~miejscu & ok.\ 12 operacji na każdy tensor parametrów & 12 $\to$ 1 \\
+col2im\_1d & \code{RawKernel}, wątek na element wejścia & błędne \code{+=} na nakładających się oknach & poprawne \\
+\bottomrule
+\end{tabularx}
+\caption{Zaimplementowane jądra CUDA i~liczba przejść po pamięci (przed $\to$ po; dla BN łącznie z~redukcją).}
+\end{table}
+
+Najważniejsze decyzje projektowe:
+\begin{itemize}[nosep]
+  \item \textbf{Łączony dostęp do pamięci} (\emph{coalescing}) -- w~\code{column\_dual\_sum} osnowa (32 wątki) czyta
+        32 sąsiednie kolumny tego samego wiersza, czyli 128 kolejnych bajtów. Każdy blok redukuje swoje wiersze
+        w~pamięci współdzielonej (tablica \code{[8][33]} -- dodatkowa kolumna eliminuje konflikty banków pamięci),
+        a~wynik dodaje jedną operacją \code{atomicAdd} na kolumnę.
+  \item \textbf{Wariancja w~jednym przejściu} -- średnia i~wariancja liczone są razem z~momentów przesuniętych
+        o~średnią kroczącą: $d = x - \mu_{run}$, $\sigma^2 = \overline{d^2} - \bar{d}^{\,2}$. Przesunięcie bliskie
+        średniej batcha zapewnia stabilność numeryczną.
+  \item \textbf{Zbieranie zamiast rozpraszania} (\emph{gather} zamiast \emph{scatter}) -- w~\code{col2im\_1d} każdy wątek
+        \emph{zbiera} wszystkie wkłady okien do swojego elementu wejścia, więc żadne dwa wątki nie piszą pod ten sam
+        adres i~operacje atomowe nie są potrzebne. To właśnie rozwiązuje błąd z~podrozdziału~\ref{sec:hpc-grad}.
+  \item \textbf{Mniej pamięci} -- połączony BatchNorm przechowuje do propagacji wstecznej tylko $\hat{x}$
+        (oryginał także $x - \mu$).
+  \item \textbf{Bezpieczny powrót} -- na backendzie NumPy (albo dla danych innych niż \code{float32}) klasy
+        \code{Fused*} wywołują kod oryginalny, więc biblioteka nadal działa bez GPU.
+\end{itemize}
+
+Przykład -- jądro \code{col2im\_1d} (gradient wejścia splotu) i~jądro aktualizacji Adama:
+
+{\footnotesize
+\begin{verbatim}
+extern "C" __global__
+void col2im_1d(const float* cols, float* dx, int B, int C, int L,
+               int out_len, int K, int stride, int pad)
+{
+  long long total = (long long)B * C * L;
+  for (long long idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += (long long)gridDim.x * blockDim.x) {       // grid-stride loop
+    int i = idx % L, c = (idx / L) % C;  long long b = idx / ((long long)L * C);
+    int ip = i + pad;                                    // pozycja w wejściu z paddingiem
+    int t_hi = min(ip / stride, out_len - 1);            // ostatnie okno obejmujące ip
+    int first = ip - K + 1;
+    int t_lo = first <= 0 ? 0 : (first + stride - 1) / stride;   // pierwsze okno
+    float acc = 0.0f;
+    for (int t = t_lo; t <= t_hi; ++t)                   // suma WSZYSTKICH nakładających się okien
+      acc += cols[((b * out_len + t) * C + c) * K + (ip - t * stride)];
+    dx[idx] = acc;
+  }
+}
+
+// adam_update (ElementwiseKernel): param, m, v aktualizowane w miejscu, jedno przejście
+m = beta1 * m + (1.0f - beta1) * grad;
+v = beta2 * v + (1.0f - beta2) * grad * grad;
+param = param - lr_t * m / (sqrtf(v) + eps);   // lr_t zawiera korekcję obciążenia
+\end{verbatim}
+}
+
+\textbf{Testy poprawności} (\code{tests/test\_cuda\_kernels.py}, \code{tests/test\_conv1d\_gradient.py}) porównują każde
+jądro z~oryginalną warstwą na GPU: wyjście, gradient wejścia, gradienty parametrów i~statystyki kroczące,
+dla kilku kształtów, w~tym rzeczywistego $256 \times 32 \times 1500$. \code{col2im\_1d} jest porównywany z~wektorową
+implementacją referencyjną, \code{FusedConv1D} z~gradientem numerycznym, a~\code{FusedAdam} z~\code{Adam} przez kilka
+kroków. Wynik: 20 testów zaliczonych, 2 pominięte (oryginalny \code{Conv1D} z~\code{padding=0}), 1 oczekiwany błąd
+(oryginalny gradient splotu). Cały zestaw testów projektu: 85 zaliczonych.
+
+% ---------------------------------------------------------------------
+\subsection{Mikrobenchmarki -- każda operacja przed i~po}
+\label{sec:hpc-mikro}
+
+Każdą operację zmierzono osobno na tensorach rzeczywistego rozmiaru (batch 256): mediana z~20 wywołań po
+3 wywołaniach rozgrzewających, z~synchronizacją GPU wokół każdego wywołania.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Operacja} & \textbf{Tensor} & \textbf{Oryginał [ms]} & \textbf{CuPy, pętla [ms]} & \textbf{Jądro CUDA [ms]} & \textbf{Przyspieszenie} \\
+\midrule
+BatchNorm forward & $256{\times}32{\times}1500$ & 1{,}090 & -- & 0{,}459 & 2{,}4$\times$ \\
+BatchNorm backward & $256{\times}32{\times}1500$ & 3{,}093 & -- & 0{,}441 & \textbf{7{,}0$\times$} \\
+LeakyReLU forward + backward & $256{\times}32{\times}1500$ & 1{,}114 & -- & 0{,}427 & 2{,}6$\times$ \\
+ELU forward + backward & $256{\times}128{\times}375$ & 1{,}787 & -- & 0{,}427 & 4{,}2$\times$ \\
+Conv1D backward (conv2) & $256{\times}32{\times}1500$ & 4{,}560 & 10{,}840 & 4{,}164 & 1{,}1$\times$ \\
+Adam (wszystkie parametry) & 134\,964 param. & 2{,}967 & -- & 0{,}233 & \textbf{12{,}7$\times$} \\
+\bottomrule
+\end{tabular}
+\caption{Mikrobenchmarki pojedynczych operacji. Dla Conv1D oryginał liczy gradient błędnie, pozostałe dwie
+implementacje -- poprawnie.}
+\end{table}
+
+\wykres{hpc_mikrobenchmarki.png}{Mikrobenchmarki: oryginalny kod CuPy vs własne jądra CUDA (skala logarytmiczna).}
+
+Największy zysk dają operacje, które wcześniej składały się z~wielu małych jąder: Adam (12 operacji na tensor
+$\to$ 1) i~propagacja wsteczna BatchNorm ($\sim$20 przejść $\to$ 2). W~przypadku splotu \textbf{poprawny} gradient
+napisany zwykłym CuPy (pętla po $K$ elementach jądra) jest 2,4 razy \emph{wolniejszy} od błędnego oryginału;
+dopiero dedykowane jądro \code{col2im\_1d} liczy go poprawnie i~jednocześnie nieco szybciej niż oryginał.
+
+% ---------------------------------------------------------------------
+\subsection{Profil po optymalizacji i~prawo Amdahla}
+\label{sec:hpc-amdahl}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Wariant} & \textbf{ms / krok treningu} & \textbf{Przyspieszenie} & \textbf{Szac.\ epoka [s] (22 batche)} \\
+\midrule
+Original                & 42{,}2 & 1{,}00$\times$ & 0{,}93 \\
+Conv fix (CuPy loop)    & 55{,}3 & 0{,}76$\times$ & 1{,}22 \\
+Fused kernels           & 23{,}1 & 1{,}82$\times$ & 0{,}51 \\
+Fused kernels + col2im  & \textbf{22{,}3} & \textbf{1{,}89$\times$} & \textbf{0{,}49} \\
+\bottomrule
+\end{tabular}
+\caption{Czas pełnego kroku treningu (bez synchronizacji po warstwach, najlepszy z~3 $\times$ 20 kroków).}
+\end{table}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Typ warstwy [ms/krok]} & \textbf{Original} & \textbf{Conv fix (CuPy loop)} & \textbf{Fused kernels} & \textbf{Fused + col2im} \\
+\midrule
+Conv1D      & 16{,}71 & 29{,}86 & 16{,}69 & 16{,}00 \\
+BatchNorm   & 17{,}81 & 17{,}86 & 3{,}24  & 3{,}16 \\
+Aktywacje   & 4{,}39  & 4{,}44  & 1{,}45  & 1{,}39 \\
+Adam        & 2{,}91  & 3{,}12  & 0{,}30  & 0{,}27 \\
+Dropout, pooling, Dense, strata, narzut & 4{,}22 & 4{,}42 & 4{,}22 & 4{,}19 \\
+\bottomrule
+\end{tabular}
+\caption{Profil kroku treningu według typu warstwy dla czterech wariantów (z~synchronizacją po warstwach).}
+\end{table}
+
+\wykres{hpc_krok_przed_po.png}{Krok treningu na GPU przed i~po zastosowaniu własnych jąder.}
+\wykres{hpc_udzialy_przed_po.png}{Przesunięcie wąskiego gardła: udział typów warstw przed i~po optymalizacji.}
+
+\textbf{Prawo Amdahla.} Jeśli część $p$ czasu programu przyspieszymy $s$ razy, cały program przyspieszy
+\[
+  S = \frac{1}{(1-p) + p/s}, \qquad S_{max} = \lim_{s\to\infty} S = \frac{1}{1-p}.
+\]
+Przepisane fragmenty (BatchNorm, aktywacje, Adam i~propagacja wsteczna splotu) zajmowały w~wariancie Original
+$p = 80\,\%$ czasu kroku i~zostały przyspieszone łącznie $s = 2{,}35$ razy. Prawo Amdahla przewiduje więc
+$S = 1{,}85\times$, a~zmierzone przyspieszenie całego kroku wyniosło \textbf{1{,}89$\times$} -- zgodność potwierdza,
+że zysk pochodzi dokładnie z~przepisanych fragmentów. Nawet nieskończenie szybkie jądra dałyby najwyżej
+$S_{max} = 4{,}96\times$, bo forward splotu, dropout i~pooling pozostały bez zmian.
+
+Po optymalizacji \textbf{wąskie gardło się przesunęło}: splot (cuBLAS + kopiowanie okien im2col) zajmuje teraz
+ok.\ 64\,\% kroku (16{,}0 z~25{,}0\,ms w~profilu), a~BatchNorm tylko ok.\ 13\,\%. Kolejnym krokiem byłoby
+więc własne jądro splotu lub użycie cuDNN.
+
+% ---------------------------------------------------------------------
+\subsection{Wpływ na jakość modelu}
+\label{sec:hpc-trening}
+
+Wytrenowano dwa modele z~\textbf{dokładnie tymi samymi ustawieniami co wariant raw} (batch 256, Adam $10^{-3}$,
+spadek $\eta$ co 30 epok, wczesne zatrzymanie po 20 epokach) i~porównano je z~modelem z~podrozdziału~5.1:
+\begin{itemize}[nosep]
+  \item \textbf{Fused kernels} -- ta sama matematyka co oryginał (łącznie z~oryginalnym gradientem splotu),
+        zmieniają się tylko jądra; pokazuje, czy samo przyspieszenie nie pogarsza jakości,
+  \item \textbf{Fused kernels + col2im} -- wersja końcowa z~poprawnym gradientem splotu.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lccccccccc}
+\toprule
+\textbf{Model} & \textbf{Acc} & \textbf{Macro F1} & \textbf{F1 Sit} & \textbf{F1 Lay} & \textbf{Epoki} & \textbf{Najl.} & \textbf{s/epokę} & \textbf{Trening [s]} & \textbf{Przysp.} \\
+\midrule
+Original (5.1)          & 0{,}937 & 0{,}941 & 0{,}762 & 0{,}744 & 88  & 68  & 0{,}971 & 86{,}9 & 1{,}00$\times$ \\
+Fused kernels           & \textbf{0{,}957} & \textbf{0{,}960} & \textbf{0{,}824} & \textbf{0{,}863} & 139 & 119 & 0{,}549 & 76{,}6 & 1{,}77$\times$ \\
+Fused kernels + col2im  & 0{,}927 & 0{,}935 & 0{,}697 & 0{,}728 & 85  & 65  & \textbf{0{,}531} & \textbf{45{,}3} & \textbf{1{,}83$\times$} \\
+\bottomrule
+\end{tabular}
+\caption{Jakość i~czas treningu modeli z~własnymi jądrami (zbiór testowy, jeden trening każdego modelu).}
+\end{table}
+
+\wykres{hpc_krzywe_uczenia.png}{Krzywe uczenia: strata i~dokładność walidacyjna w~funkcji epoki oraz dokładność
+walidacyjna w~funkcji rzeczywistego czasu treningu.}
+\wykres{hpc_f1_per_aktywnosc.png}{F1 dla każdej aktywności: oryginał vs modele z~własnymi jądrami.}
+
+Interpretacja:
+\begin{itemize}
+  \item \textbf{Czas:} średnia epoka skróciła się z~0{,}97 do 0{,}53--0{,}55\,s (\textbf{1,8$\times$}), zgodnie
+        z~pomiarem kroku z~podrozdziału~\ref{sec:hpc-amdahl}. Na wykresie dokładności w~funkcji czasu modele
+        z~własnymi jądrami osiągają ten sam poziom dokładności walidacyjnej wyraźnie wcześniej.
+  \item \textbf{Jakość nie pogorszyła się z~powodu jąder.} Model \emph{Fused kernels} liczy dokładnie to samo co
+        oryginał (co potwierdzają testy) i~osiągnął 0{,}957 wobec 0{,}937. Różnica nie jest zasługą jąder, tylko
+        losowości pojedynczego treningu (inna inicjalizacja wag, inna kolejność batchy; trening trwał też dłużej --
+        139 zamiast 88 epok, zanim zadziałało wczesne zatrzymanie).
+  \item \textbf{Poprawny gradient splotu} dał w~tym pojedynczym treningu 0{,}927 -- o~1 p.p.\ mniej niż oryginał,
+        przy treningu zatrzymanym już po 85 epokach. Zmienność między treningami tej samej konfiguracji sięga
+        2 p.p.\ (rozdział~6), więc \textbf{na podstawie jednego treningu nie da się stwierdzić}, czy poprawka gradientu
+        zmienia jakość. Rozstrzygnięcie wymaga kilku treningów z~różnymi ziarnami losowania.
+\end{itemize}
+
+% ---------------------------------------------------------------------
+\subsection{Zestawienie wszystkich podejść}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{llcccr}
+\toprule
+\textbf{Podejście} & \textbf{Wejście} & \textbf{Accuracy} & \textbf{Macro F1} & \textbf{s/epokę} & \textbf{Trening [s]} \\
+\midrule
+Własna sieć (wariant 1)                 & raw    & 0{,}937 & 0{,}941 & 0{,}97 & 87 \\
+Własna sieć (wariant 3)                 & hybrid & 0{,}936 & 0{,}940 & 1{,}10 & 119 \\
+Własna sieć, batch 128 (rozdz.~7.1)     & raw    & 0{,}954 & 0{,}958 & 1{,}01 & 144 \\
+PyTorch CNN, batch 128 (rozdz.~7.1)     & raw    & 0{,}948 & 0{,}950 & \textbf{0{,}29} & \textbf{38} \\
+PatchTST                                & raw    & 0{,}962 & 0{,}961 & 5{,}15 & 315 \\
+PatchTST                                & hybrid & \textbf{0{,}964} & \textbf{0{,}963} & 7{,}33 & 433 \\
+GRU                                     & raw    & 0{,}899 & 0{,}908 & 1{,}72 & 62 \\
+GRU                                     & hybrid & 0{,}926 & 0{,}932 & 1{,}78 & 128 \\
+Własna sieć -- A (wagi zbalansowane)    & raw    & 0{,}888 & 0{,}896 & 0{,}97 & 64 \\
+Własna sieć -- B (wagi pozycji)         & raw    & 0{,}946 & 0{,}947 & 0{,}97 & 109 \\
+Własna sieć -- C (log-energia)          & raw+2  & 0{,}941 & 0{,}950 & 0{,}99 & 138 \\
+Własna sieć -- D (C + B)                & raw+2  & 0{,}892 & 0{,}888 & 1{,}00 & 53 \\
+Własna sieć -- Fused kernels            & raw    & 0{,}957 & 0{,}960 & 0{,}55 & 77 \\
+Własna sieć -- Fused kernels + col2im   & raw    & 0{,}927 & 0{,}935 & 0{,}53 & 45 \\
+\bottomrule
+\end{tabular}
+\caption{Wszystkie podejścia z~projektu na wspólnym zbiorze testowym (karta RTX 5070).}
+\end{table}
+
+\wykres{hpc_wszystkie_podejscia.png}{Jakość (makro-F1) w~funkcji kosztu (średni czas epoki, skala logarytmiczna)
+dla wszystkich podejść; gwiazdki -- modele z~własnymi jądrami CUDA.}
+
+Własne jądra przesunęły własną sieć w~lewo na wykresie jakość--koszt: przy tej samej jakości jej epoka jest
+1,8 razy krótsza, a~cały trening wariantu z~\code{col2im} trwał 45\,s zamiast 87\,s. Szybsza pozostaje tylko
+implementacja PyTorch (cuDNN), mierzona jednak przy batchu 128, więc porównanie czasów epok nie jest bezpośrednie.
+
+% =====================================================================
+\section{Wnioski końcowe}
+
+\subsection{Ocena własnej implementacji}
+
+Zaimplementowana od podstaw biblioteka jest konkurencyjna:
+\begin{itemize}[nosep]
+  \item ta sama architektura w~PyTorch uczy się podobnie i~osiąga porównywalną jakość
+        (0{,}954 vs 0{,}948 dokładności). Podobne krzywe uczenia \emph{nie} dowodzą jednak poprawności gradientów:
+        test numeryczny z~rozdziału~\ref{sec:hpc-grad} wykazał błędny gradient wejścia oryginalnego \code{Conv1D},
+        poprawiony w~\code{FusedConv1D},
+  \item w~bezpośrednim porównaniu z~PatchTST i~GRU własna sieć ma najmniej parametrów, najkrótszą epokę
+        i~najszybszą inferencję, a~do najlepszego modelu traci ok.\ 2,5 p.p.\ dokładności,
+  \item przełączenie na GPU przez CuPy przyspiesza trening 47-krotnie bez zmian w~kodzie warstw,
+  \item własne jądra CUDA C++ przyspieszają krok treningu dodatkowo 1,89 raza (epoka 0{,}97 $\to$ 0{,}53\,s);
+        zmierzony zysk zgadza się z~przewidywaniem prawa Amdahla (1,85$\times$),
+  \item biblioteka obejmuje także maskowanie sekwencji o~zmiennej długości, wczesne zatrzymanie
+        z~przywracaniem wag, harmonogram współczynnika uczenia, ważenie klas oraz zapis i~odczyt modelu
+        niezależny od backendu.
+\end{itemize}
+
+\subsubsection{Napotkane problemy i~ich poprawa}
+\label{sec:problemy}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{>{\raggedright\arraybackslash}p{4.2cm} X}
+\toprule
+\textbf{Problem} & \textbf{Przyczyna i~rozwiązanie} \\
+\midrule
+CuPy nie działał na RTX 5070 &
+  Architektura Blackwell (\code{sm\_120}) wymaga CUDA $\geq$ 12.8, a~dostępny NVRTC 12.6 zgłaszał
+  \code{CUDA\_ERROR\_NO\_BINARY\_FOR\_GPU}. Rozwiązanie: \code{cupy-cuda12x[ctk]} z~\code{cuda-toolkit>=12.8}
+  i~PyTorch w~wersji cu128 (wcześniej PyTorch cu126 ładował starszą bibliotekę NVRTC). Backend sprawdza
+  teraz, czy NVRTC potrafi skompilować jądro, i~w~razie problemu przechodzi na CPU. \\
+\addlinespace
+Trening na GPU wolniejszy niż oczekiwano (epoka kilka razy dłuższa) &
+  Bufory pośrednie warstw (okna im2col w~\code{Conv1D}, ok.\ 12\,GB) zostawały w~pamięci po predykcji;
+  pamięć karty przepełniała się, a~sterownik Windows (WDDM) przenosił dane do RAM.
+  Rozwiązanie: predykcja i~walidacja w~paczkach po 512 próbek, \code{clear\_cache()} po predykcji,
+  \code{backend.free\_memory()} między treningami. \\
+\addlinespace
+Gradient \code{float64} w~ReLU i~LeakyReLU &
+  \code{astype(float)} i~\code{where(..., 1.0, alpha)} promowały gradient \code{float32} do \code{float64},
+  co spowalniało obliczenia na GPU i~powodowało błąd w~\code{Dense} (bufor \code{out=}). Poprawiono
+  zachowanie typu i~dodano testy typu dla wszystkich aktywacji. \\
+\addlinespace
+Softmax: suma w~\code{float32} dla danych \code{float64} &
+  Wymuszony typ sumy powodował, że prawdopodobieństwa nie sumowały się dokładnie do 1. Usunięto wymuszanie typu. \\
+\addlinespace
+Zawyżone wyniki porównania wariantów &
+  Porównanie wykonywano na nowym, niestratyfikowanym podziale (\code{random\_state=2}), którego ,,test''
+  w~większości pokrywał się z~danymi treningowymi. Wszystkie rozdziały używają teraz jednego podziału, co sprawdza asercja. \\
+\addlinespace
+Niejednakowe warunki porównania modeli &
+  Pętle PyTorch dla PatchTST i~GRU nie przywracały najlepszych wag, a~czas epoki nie obejmował walidacji.
+  Ujednolicono oba elementy i~ponownie wytrenowano modele (wersje \code{\_v2}). \\
+\addlinespace
+Wielokrotny trening przy każdym uruchomieniu notebooka &
+  Pamięć podręczna modeli i~historii treningu w~\code{models/} (\code{train\_or\_load}). \\
+\addlinespace
+BatchNormalization po osi czasu &
+  W~blokach konwolucyjnych parametry $\gamma,\beta$ i~statystyki są liczone dla każdego \emph{kroku czasowego}
+  (ostatnia oś), a~nie dla każdego kanału jak w~\code{BatchNorm1d}. Stąd różnica 4\,802 parametrów względem PyTorch.
+  Model działa poprawnie, ale normalizacja nie jest niezależna od położenia w~czasie -- pozostawiono to jako
+  kierunek dalszych prac. \\
+\addlinespace
+Błędny gradient wejścia \code{Conv1D} &
+  \code{+=} na nakładających się oknach \code{as\_strided} nie sumuje wkładów (błąd względny 85--96\,\%).
+  Wykryty testem numerycznym; poprawny gradient liczy jądro \code{col2im\_1d} w~\code{FusedConv1D}.
+  Oryginał pozostawiono dla porównywalności wyników (rozdział~\ref{sec:hpc-grad}). \\
+\addlinespace
+Pomiar czasu na GPU &
+  Obliczenia CuPy są asynchroniczne -- pomiar bez synchronizacji mierzy tylko zlecenie jądra. Profiler
+  synchronizuje urządzenie wokół każdej mierzonej operacji. \\
+\addlinespace
+Wąskie gardło GPU: wiele małych jąder &
+  BatchNorm, aktywacje i~Adam ograniczone przepustowością pamięci. Rozwiązanie: fuzja jąder w~CUDA C++
+  (BatchNorm backward 7$\times$, Adam 12,7$\times$ szybciej). \\
+\bottomrule
+\end{tabularx}
+\caption{Najważniejsze problemy napotkane w~trakcie projektu.}
+\end{table}
+
+Po poprawkach przechodzi 85 testów jednostkowych (m.in.\ testy numerycznych gradientów Softmax, ważonej
+entropii krzyżowej i~splotu, testy zgodności jąder CUDA z~oryginalnymi warstwami, testy zachowania typu
+\code{float32}, test zapisu i~odczytu modelu); test gradientu oryginalnego \code{Conv1D} jest oznaczony
+jako oczekiwany błąd.
+
+\subsection{Reprezentacja danych a~jakość modelu}
+
+\begin{itemize}[nosep]
+  \item Surowe kanały (raw) zawierają całą potrzebną informację. Dodanie modułów (hybrid) nie poprawia
+        wyniku CNN ani transformera, pomaga jedynie sieci rekurencyjnej (+2,4 p.p.\ makro-F1 dla GRU).
+  \item Same moduły (magnitude) tracą informację o~kierunku ruchu: $-5$ p.p.\ dokładności.
+  \item Najważniejszym ograniczeniem jest sam zbiór danych: \textbf{brak grawitacji w~sygnale przyspieszenia}
+        uniemożliwia wiarygodne rozróżnienie siedzenia, stania i~leżenia. Ważenie klas pozycji
+        (+9 p.p.\ F1 dla Lay) i~cechy log-energii częściowo kompensują ten brak.
+\end{itemize}
+
+\subsection{Porównanie podejść}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+\textbf{Model} & \textbf{Mocne strony} & \textbf{Słabe strony} \\
+\midrule
+Własna 1D CNN & najmniej parametrów, najszybsza epoka i~inferencja, najlepsza w~aktywnościach dynamicznych
+  & słabsza w~pozycjach statycznych; wolniejsza od PyTorch przy tej samej architekturze (po własnych jądrach CUDA różnica zmalała z~ok.\ 3,4 do ok.\ 1,8 raza) \\
+PyTorch CNN & ok.\ 3,4 razy szybsza epoka dzięki cuDNN, ta sama jakość & brak warstwy GlobalConcatPool -- trzeba ją napisać \\
+PatchTST & najwyższa jakość (0{,}962--0{,}964), najlepsza w~Sit/Lay
+  & 4,5 razy więcej parametrów, 5--7 razy dłuższa epoka, silne przeuczenie \\
+GRU & najszybciej osiąga najlepszą epokę, korzysta z~kanałów modułów & niestabilny trening na długich sekwencjach, najsłabszy na raw \\
+\bottomrule
+\end{tabularx}
+\caption{Porównanie jakościowe podejść.}
+\end{table}
+
+Przy ograniczonych zasobach (urządzenie mobilne, inferencja w~czasie rzeczywistym) własna sieć CNN oferuje
+najlepszy kompromis jakości i~kosztu. Gdy najważniejsza jest dokładność, a~zasoby nie są ograniczeniem,
+najlepszym wyborem jest PatchTST.
+
+\subsection{Potencjalne kierunki dalszego rozwoju}
+
+\begin{itemize}[nosep]
+  \item \textbf{Dane z~grawitacją} -- surowy akcelerometr lub wektor grawitacji z~fuzji czujników
+        przywróciłby informację o~orientacji i~najprawdopodobniej rozwiązał problem Sit/Lay.
+  \item \textbf{BatchNormalization po kanałach} w~blokach konwolucyjnych (zgodnie z~\code{BatchNorm1d}).
+  \item \textbf{Wydajność}: po fuzji jąder wąskim gardłem jest splot (ok.\ 64\,\% kroku) -- kolejny krok to własne
+        jądro splotu bez materializacji okien im2col lub wywołania cuDNN; dalej fuzja dropoutu i~poolingu,
+        Adam aktualizujący wszystkie tensory jednym jądrem (\emph{multi-tensor apply}), mieszana precyzja
+        (\code{float16}), a~na CPU -- splot w~C++ z~OpenMP.
+  \item \textbf{Wpływ poprawnego gradientu splotu}: kilka treningów z~różnymi ziarnami dla wariantów
+        z~oryginalnym i~poprawnym gradientem, aby rozstrzygnąć, czy poprawka zmienia jakość modelu.
+  \item \textbf{Rzetelność wyników}: powtórzenie treningów z~kilkoma ziarnami losowania i~raportowanie średniej
+        oraz odchylenia standardowego; walidacja krzyżowa; dopasowanie \code{StandardScaler} wyłącznie na
+        zbiorze treningowym (obecnie statystyki liczone są na całym zbiorze, co jest drobnym przeciekiem informacji).
+  \item \textbf{Stabilizacja modeli referencyjnych}: przycinanie gradientu w~GRU, regularyzacja i~dropout
+        w~PatchTST, przekazanie maski długości do PatchTST.
+  \item \textbf{Nowe elementy biblioteki}: warstwy rekurencyjne (GRU/LSTM), MaxPooling, regularyzacja L2,
+        harmonogramy współczynnika uczenia (cosine, warm-up), augmentacja sygnałów (szum, skalowanie, rotacje).
+  \item \textbf{Wdrożenie}: rozwój aplikacji \code{app/} do klasyfikacji aktywności w~czasie rzeczywistym
+        na danych strumieniowanych z~telefonu.
+\end{itemize}
+
+% =====================================================================
+\section{Bibliografia i~źródła}
+
+% thebibliography tworzy własny nagłówek \section*{...} - wyłączamy go lokalnie,
+% bo numerowany nagłówek „Bibliografia i źródła” jest już powyżej.
+\begingroup
+\renewcommand{\section}[2]{}
+\begin{thebibliography}{99}
+
+\bibitem{sikder2021kuhar}
+N.~Sikder, A.-A.~Nahid,
+\textit{KU-HAR: An open dataset for heterogeneous human activity recognition},
+Pattern Recognition Letters, 146, 46--54, 2021.
+
+\bibitem{wang2019survey}
+J.~Wang, Y.~Chen, S.~Hao, X.~Peng, L.~Hu,
+\textit{Deep learning for sensor-based activity recognition: A survey},
+Pattern Recognition Letters, 119, 3--11, 2019.
+
+\bibitem{ronao2016cnn}
+C.~A.~Ronao, S.-B.~Cho,
+\textit{Human activity recognition with smartphone sensors using deep learning architectures},
+Expert Systems with Applications, 59, 235--246, 2016.
+
+\bibitem{hammerla2016deep}
+N.~Y.~Hammerla, S.~Halloran, T.~Plötz,
+\textit{Deep, convolutional, and recurrent models for human activity recognition using wearables},
+IJCAI, 2016.
+
+\bibitem{yurtman2017orientation}
+A.~Yurtman, B.~Barshan,
+\textit{Activity recognition invariant to sensor orientation with wearable motion sensors},
+Sensors, 17(8), 1838, 2017.
+
+\bibitem{shoaiB2014fusion}
+M.~Shoaib, S.~Bosch, O.~D.~Incel, H.~Scholten, P.~J.~M.~Havinga,
+\textit{Fusion of smartphone motion sensors for physical activity recognition},
+Sensors, 14(6), 10146--10176, 2014.
+
+\bibitem{ioffe2015bn}
+S.~Ioffe, C.~Szegedy,
+\textit{Batch normalization: Accelerating deep network training by reducing internal covariate shift},
+ICML, 2015.
+
+\bibitem{kingma2015adam}
+D.~P.~Kingma, J.~Ba,
+\textit{Adam: A method for stochastic optimization},
+ICLR, 2015.
+
+\bibitem{he2015delving}
+K.~He, X.~Zhang, S.~Ren, J.~Sun,
+\textit{Delving deep into rectifiers: Surpassing human-level performance on ImageNet classification},
+ICCV, 2015.
+
+\bibitem{srivastava2014dropout}
+N.~Srivastava, G.~Hinton, A.~Krizhevsky, I.~Sutskever, R.~Salakhutdinov,
+\textit{Dropout: A simple way to prevent neural networks from overfitting},
+JMLR, 15, 1929--1958, 2014.
+
+\bibitem{clevert2016elu}
+D.-A.~Clevert, T.~Unterthiner, S.~Hochreiter,
+\textit{Fast and accurate deep network learning by exponential linear units (ELUs)},
+ICLR, 2016.
+
+\bibitem{maas2013lrelu}
+A.~L.~Maas, A.~Y.~Hannun, A.~Y.~Ng,
+\textit{Rectifier nonlinearities improve neural network acoustic models},
+ICML Workshop, 2013.
+
+\bibitem{lin2014gap}
+M.~Lin, Q.~Chen, S.~Yan,
+\textit{Network in network},
+ICLR, 2014.
+
+\bibitem{cho2014gru}
+K.~Cho, B.~van Merriënboer, C.~Gulcehre, D.~Bahdanau, F.~Bougares, H.~Schwenk, Y.~Bengio,
+\textit{Learning phrase representations using RNN encoder-decoder for statistical machine translation},
+EMNLP, 2014.
+
+\bibitem{chung2014gru}
+J.~Chung, C.~Gulcehre, K.~Cho, Y.~Bengio,
+\textit{Empirical evaluation of gated recurrent neural networks on sequence modeling},
+arXiv:1412.3555, 2014.
+
+\bibitem{vaswani2017attention}
+A.~Vaswani i~in.,
+\textit{Attention is all you need},
+NeurIPS, 2017.
+
+\bibitem{nie2023patchtst}
+Y.~Nie, N.~H.~Nguyen, P.~Sinthong, J.~Kalagnanam,
+\textit{A time series is worth 64 words: Long-term forecasting with transformers},
+ICLR, 2023.
+
+\bibitem{wolf2020transformers}
+T.~Wolf i~in.,
+\textit{Transformers: State-of-the-art natural language processing},
+EMNLP (System Demonstrations), 2020.
+
+\bibitem{van2011numpy}
+S.~van der Walt, S.~C.~Colbert, G.~Varoquaux,
+\textit{The NumPy array: A structure for efficient numerical computation},
+Computing in Science \& Engineering, 13(2), 22--30, 2011.
+
+\bibitem{okuta2017cupy}
+R.~Okuta, Y.~Unno, D.~Nishino, S.~Hido, C.~Loomis,
+\textit{CuPy: A NumPy-compatible library for NVIDIA GPU calculations},
+LearningSys Workshop, NIPS, 2017.
+
+\bibitem{chetlur2014cudnn}
+S.~Chetlur i~in.,
+\textit{cuDNN: Efficient primitives for deep learning},
+arXiv:1410.0759, 2014.
+
+\bibitem{paszke2019pytorch}
+A.~Paszke i~in.,
+\textit{PyTorch: An imperative style, high-performance deep learning library},
+NeurIPS, 2019.
+
+\bibitem{pedregosa2011sklearn}
+F.~Pedregosa i~in.,
+\textit{Scikit-learn: Machine learning in Python},
+JMLR, 12, 2825--2830, 2011.
+
+\end{thebibliography}
+\endgroup
+
+\end{document}
